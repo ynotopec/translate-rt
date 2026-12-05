@@ -17,7 +17,9 @@ def _frontend_api_base():
         return explicit_base
 
     scheme = os.environ.get('TRANSLATE_RT_API_SCHEME', 'https').strip()
-    host = os.environ.get('TRANSLATE_RT_API_HOST', 'api-translate-rt.ailab.infocepo.com').strip()
+    host = os.environ.get('TRANSLATE_RT_API_HOST', '').strip()
+    if not host:
+        return ''
     return f'{scheme}://{host}'
 
 
@@ -44,7 +46,11 @@ def proxy_api(operation):
     if token:
         headers['Authorization'] = f'Bearer {token}'
     override = {'upload': 'TRANSLATE_RT_UPLOAD_URL', 'tts-proxy': 'TRANSLATE_RT_TTS_URL'}
-    url = os.getenv(override.get(operation, ''), '') or _join_url(_frontend_api_base(), paths[operation])
+    endpoint_override = os.getenv(override.get(operation, ''), '')
+    api_base = _frontend_api_base()
+    if not endpoint_override and not api_base:
+        return jsonify(detail='URL du service backend non configurée : définir TRANSLATE_RT_API_BASE'), 503
+    url = endpoint_override or _join_url(api_base, paths[operation])
     try:
         response = requests.post(url, data=request.get_data(), headers=headers, timeout=(5, float(os.getenv('PROXY_READ_TIMEOUT', '120'))))
     except requests.Timeout:
