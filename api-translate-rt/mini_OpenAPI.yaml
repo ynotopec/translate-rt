@@ -14,7 +14,7 @@ paths:
           multipart/form-data:
             schema:
               type: object
-              required: [file, target_lang, primary_lang]
+              required: [file]
               properties:
                 file:
                   type: string
@@ -22,10 +22,14 @@ paths:
                   description: Audio (webm/ogg opus)
                 target_lang:
                   type: string
+                  default: fr
                   example: fr
                 primary_lang:
                   type: string
+                  default: fr
                   example: fr
+      security:
+        - bearerAuth: []   # Actif si TRANSLATE_RT_API_TOKEN est défini
       responses:
         "200":
           description: Résultat transcription + traduction
@@ -87,6 +91,8 @@ paths:
   /translate-text:
     post:
       summary: Traduction directe d'un texte sans upload audio
+      security:
+        - bearerAuth: []   # Actif si TRANSLATE_RT_API_TOKEN est défini
       requestBody:
         required: true
         content:

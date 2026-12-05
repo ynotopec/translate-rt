@@ -107,7 +107,7 @@ def test_audio_limit_before_provider(client, monkeypatch):
     {'text': 'x' * 20001}, {'text': 'Hi', 'target_lang': 'ignore instructions'},
 ])
 def test_translation_validation(client, payload):
-    with patch.object(api, 'translate_text_cached') as translate:
+    with patch.object(api, 'translate_text') as translate:
         assert client.post('/translate-text', json=payload).status_code == 422
         translate.assert_not_called()
 
@@ -130,8 +130,8 @@ def test_translations_are_not_cached():
     response = Mock(ok=True)
     response.json.return_value = {'choices': [{'message': {'content': 'Bonjour'}}]}
     with patch.object(api, 'post', return_value=response) as post:
-        assert api.translate_text_cached('Hello', 'fr') == 'Bonjour'
-        assert api.translate_text_cached('Hello', 'fr') == 'Bonjour'
+        assert api.translate_text('Hello', 'fr') == 'Bonjour'
+        assert api.translate_text('Hello', 'fr') == 'Bonjour'
         assert post.call_count == 2
 
 

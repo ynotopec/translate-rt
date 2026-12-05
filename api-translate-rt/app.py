@@ -1,4 +1,3 @@
-# /home/ailab/api-translate-rt/app.py
 import logging
 import os
 import re
@@ -85,6 +84,19 @@ def _safe_json(response: requests.Response) -> Dict[str, Any]:
         raise HTTPException(status_code=502, detail='Invalid JSON response from upstream') from exc
 
 
+def _provider_url(subdomain: str, path: str) -> str:
+    """Build a default provider URL from AI_DEV_API_SCHEME/AI_DEV_API_DOMAIN.
+
+    Returns an empty string when no domain is configured so startup validation
+    can report it instead of calling a malformed URL.
+    """
+    scheme = os.getenv('AI_DEV_API_SCHEME', 'https')
+    domain = os.getenv('AI_DEV_API_DOMAIN', '').strip()
+    if not domain:
+        return ''
+    return f'{scheme}://{subdomain}.{domain}{path}'
+
+
 # ────────────────────────────── Config ──────────────────────────────
 class Cfg:
     AUDIO_API_KEY = os.getenv('AUDIO_API_KEY')
@@ -92,26 +104,14 @@ class Cfg:
     OPENAI_API_BASE = os.getenv('OPENAI_API_BASE', '').rstrip('/')
     OPENAI_MODEL = os.getenv('OPENAI_API_MODEL', 'gpt-oss')
 
-    AI_DEV_API_SCHEME = os.getenv('AI_DEV_API_SCHEME', 'https')
-    AI_DEV_API_DOMAIN = os.getenv('AI_DEV_API_DOMAIN', 'ai-dev.numerique-interieur.com')
-
-    WHISPER_URL = os.getenv(
-        'WHISPER_URL',
-        f'{AI_DEV_API_SCHEME}://api-audio2txt.{AI_DEV_API_DOMAIN}/v1/audio/transcriptions',
-    )
+    WHISPER_URL = os.getenv('WHISPER_URL', '') or _provider_url('api-audio2txt', '/v1/audio/transcriptions')
     STT_MODEL = os.getenv('STT_MODEL', 'whisper-1')
 
-    DIAR_URL = os.getenv(
-        'DIAR_URL',
-        f'{AI_DEV_API_SCHEME}://api-diarization.{AI_DEV_API_DOMAIN}/upload-audio/',
-    )
+    DIAR_URL = os.getenv('DIAR_URL', '') or _provider_url('api-diarization', '/upload-audio/')
     DIAR_TOKEN = os.getenv('DIARIZATION_TOKEN')
 
     TTS_API_KEY = os.getenv('TTS_API_KEY')
-    TTS_URL = os.getenv(
-        'TTS_API_URL',
-        f'{AI_DEV_API_SCHEME}://api-txt2audio.{AI_DEV_API_DOMAIN}/v1/audio/speech',
-    )
+    TTS_URL = os.getenv('TTS_API_URL', '') or _provider_url('api-txt2audio', '/v1/audio/speech')
 
     CONNECT_TIMEOUT = _env_timeout('CONNECT_TIMEOUT', 5)
     REQUEST_TIMEOUT = _env_timeout('REQUEST_TIMEOUT', 30)
@@ -169,6 +169,8 @@ if not Cfg.OPENAI_API_KEY:
     missing_env.append('OPENAI_API_KEY')
 if not Cfg.OPENAI_API_BASE:
     missing_env.append('OPENAI_API_BASE')
+if not Cfg.WHISPER_URL:
+    missing_env.append('WHISPER_URL (or AI_DEV_API_DOMAIN)')
 
 if missing_env:
     raise RuntimeError(f"Missing mandatory env variable(s): {', '.join(missing_env)}")
@@ -303,8 +305,8 @@ def _looks_like_noise(text: str, whisper_payload: Dict[str, Any]) -> bool:
     return False
 
 
-def translate_text_cached(text: str, lang: str) -> str:
-    """Legacy helper name; deliberately no shared cache of conversation content."""
+def translate_text(text: str, lang: str) -> str:
+    """Translate text through the configured provider; no shared cache of conversation content."""
     lang = _sanitize_lang(lang)
     lang_prompt = LANG_NAME.get(lang, lang)
 
@@ -361,7 +363,7 @@ def build_translations(text: str, detected_lang: str, primary_lang: str, target_
     if not targets:
         return result
 
-    futures = {lang: io_pool.submit(translate_text_cached, text, lang) for lang in targets}
+    futures = {lang: io_pool.submit(translate_text, text, lang) for lang in targets}
 
     first_error: Optional[HTTPException] = None
     for lang, future in futures.items():
@@ -568,7 +570,7 @@ def translate_text_endpoint(payload: TextTranslationRequest) -> TextTranslationR
     target_lang = _sanitize_lang(payload.target_lang)
 
     try:
-        translation = translate_text_cached(text, target_lang)
+        translation = translate_text(text, target_lang)
     except HTTPException:
         raise
     except Exception as exc:
