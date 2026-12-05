@@ -3,16 +3,20 @@
 ```mermaid
 mindmap
   root((translate-rt))
-    Frontend
-      "Flask shell"
-        "frontend/app.py"
+    Frontend (Flask, repo root)
+      "app.py"
         "Exposes '/' route"
-        "Serves static assets"
+        "Same-origin /api/* proxy to the backend"
+        "X-Translate-RT header + origin checks"
+      "frontend_security.py"
+        "FRONTEND_AUTH_MODE: none/basic/proxy"
+        "CSP nonces, security headers"
+        "/.well-known/security.txt"
       "Static UI"
-        "frontend/static/html/index.html"
+        "static/html/index.html"
         "DSFR layout + controls"
       "Recorder & UI logic"
-        "frontend/static/js/code.js"
+        "static/js/code.js"
         "Modules"
           "Utilities & DOM bindings"
           "Config: Net, Limits, VADParams"
@@ -25,14 +29,16 @@ mindmap
         "Helpers"
           "Error banners"
           "JSON export"
-    FastAPI
-      "api-translate-rt/app.py"
+    Backend (FastAPI, api-translate-rt/)
+      "app.py"
       Services
         "Environment-driven Cfg"
         "requests Session pooling"
         "Whisper transcription proxy"
         "Optional diarisation"
-        "LRU-cached translations"
+        "Provider-backed translations (no cache)"
+      Guards
+        "guards.py: Bearer token, size, concurrency, rate limits"
       Endpoints
         "/upload"
           "Validate chunk size"
@@ -45,34 +51,20 @@ mindmap
           "Dedicated translate_text helper"
         "/tts-proxy"
           "Relay JSON payload to TTS"
+        "/healthz"
       Entrypoint
-        "uvicorn runner"
-    "Realtime WebSocket API"
-      "api-realtime-ai-futur/app.py"
-      "Config helpers"
-        "Env coercion utilities"
-        "Payload preview logging"
-      "Conversation state"
-        "WSConv history store"
-        "Session configuration"
-        "OpenAI chat prompts"
-      "Audio processing"
-        "PCM resampling buffers"
-        "WebRTC VAD turn detection"
-        "Whisper transcription bridge"
-      "Response pipeline"
-        "Background response threads"
-        "Chat completions"
-        "TTS synthesis & streaming"
-      "WebSocket handling"
-        "Auth token checks"
-        "Session/update events"
-        "Audio buffer commands"
-        "Error reporting"
+        "uvicorn runner (run.sh)"
+    Deployment
+      "Dockerfile + compose.yaml"
+      "deploy/nginx.conf (standalone example)"
+      "deploy/translate-rt.service (systemd example)"
+      "install.sh / run.sh (uv venv in ~/venv/<dir>)"
     Docs
       "README.md overview"
+      "SECURITY.md"
       "docs/streaming-sequence.md"
-      "frontend/app_diagram.md"
+      "api-translate-rt/README.md"
+      "api-translate-rt/mini_OpenAPI.yaml"
 ```
 
 This Mermaid mind map highlights the major subsystems, files and responsibilities in the real-time translation project.
