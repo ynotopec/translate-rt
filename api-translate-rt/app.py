@@ -305,8 +305,8 @@ def _looks_like_noise(text: str, whisper_payload: Dict[str, Any]) -> bool:
     return False
 
 
-def translate_text_cached(text: str, lang: str) -> str:
-    """Legacy helper name; deliberately no shared cache of conversation content."""
+def translate_text(text: str, lang: str) -> str:
+    """Translate text through the configured provider; no shared cache of conversation content."""
     lang = _sanitize_lang(lang)
     lang_prompt = LANG_NAME.get(lang, lang)
 
@@ -363,7 +363,7 @@ def build_translations(text: str, detected_lang: str, primary_lang: str, target_
     if not targets:
         return result
 
-    futures = {lang: io_pool.submit(translate_text_cached, text, lang) for lang in targets}
+    futures = {lang: io_pool.submit(translate_text, text, lang) for lang in targets}
 
     first_error: Optional[HTTPException] = None
     for lang, future in futures.items():
@@ -570,7 +570,7 @@ def translate_text_endpoint(payload: TextTranslationRequest) -> TextTranslationR
     target_lang = _sanitize_lang(payload.target_lang)
 
     try:
-        translation = translate_text_cached(text, target_lang)
+        translation = translate_text(text, target_lang)
     except HTTPException:
         raise
     except Exception as exc:
