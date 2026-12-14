@@ -1,121 +1,134 @@
-// /static/js/code.js — patch complet
-
 (() => {
-  // =========================
-  // Utils
-  // =========================
-  const $ = (q) => document.querySelector(q);
-  const $$ = (q) => document.querySelectorAll(q);
-  const now = () => Date.now();
-
-  const getSupportedMimeType = () => {
-    const candidates = ['audio/webm;codecs=opus', 'audio/ogg;codecs=opus'];
-    return candidates.find(t => MediaRecorder.isTypeSupported(t)) || '';
+  'use strict';
+  const $ = id => document.getElementById(id);
+  const config = window.TRANSLATE_RT_CONFIG || {};
+  const view = $('workspace');
+  const log = $('transcriptionResult');
+  const mic = $('recordButton');
+  const tts = $('toggleTTS');
+  const languageList = $('langSelect');
+  const languages = [...languageList.options];
+  const names = new Map(languages.map(option => [option.value, option.textContent]));
+  const read = key => { try { return localStorage.getItem(key); } catch { return null; } };
+  const save = (key, value) => { try { localStorage.setItem(key, value); } catch {} };
+  const savedLanguage = (key, fallback) => names.has(read(key)) ? read(key) : fallback;
+  let primary = savedLanguage('primaryLang', 'fr');
+  let target = savedLanguage('targetLang', 'en');
+  if (target === primary) target = primary === 'fr' ? 'en' : 'fr';
+  const history = [];
+  const voices = new Map();
+  let nextVoice = 1;
+  const now = () => performance.now();
+  const State = {
+    recording: false, starting: false, closing: false,
+    mediaRecorder: null, stream: null, audioContext: null,
+    levelEMA: 0, noiseFloor: .002, vadTimer: null,
   };
 
-  const countWords = (text) => (
-    (text || '')
-      .trim()
-      .split(/\s+/)
-      .filter(Boolean)
-      .length
-  );
+  function warn(message) {
+    $('error').querySelector('span').textContent = message;
+    $('error').hidden = false;
+  }
 
-  const safeText = (value) => value == null ? '' : String(value);
+  function status() {
+    const { recording, starting, closing } = State;
+    const pending = closing || uploads.length > 0;
+    mic.disabled = starting || (!recording && pending);
+    mic.classList.toggle('live', recording);
+    mic.querySelector('span').textContent = recording ? 'Arrêter' : 'Démarrer';
+    $('clear').disabled = $('diarize').disabled = recording || starting || pending;
+    $('saveLogButton').disabled = !history.length || pending;
+    for (const id of ['primary', 'target', 'swap']) $(id).disabled = recording || starting;
+    $('status').classList.toggle('live', recording && !playing);
+    $('status').textContent = starting ? 'Autorisez le micro…'
+      : playing ? (recording ? 'Lecture · micro en pause' : 'Lecture en cours')
+      : recording ? (pending ? 'Écoute · traduction…' : 'À l’écoute')
+      : pending ? 'Traduction en cours…' : 'Micro arrêté';
+  }
 
-  const appendText = (parent, text) => {
-    parent.appendChild(document.createTextNode(text));
+  function updatePair() {
+    for (const [id, lang, label] of [['primary', primary, 'Langue principale'], ['target', target, 'Seconde langue']]) {
+      $(id).textContent = names.get(lang).replace(' (États-Unis)', '').replace(' (Brésil)', '');
+      $(id).title = names.get(lang);
+      $(id).setAttribute('aria-label', label + ' : ' + names.get(lang));
+    }
+    save('primaryLang', primary);
+    save('targetLang', target);
+  }
+
+  const normalize = value => value.normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase();
+  let editing;
+  function filterLanguages() {
+    const query = normalize($('search').value.trim());
+    const matches = languages.filter(o => normalize(o.textContent).includes(query) || o.value === query);
+    languageList.replaceChildren(...matches);
+    const current = editing === 'primary' ? primary : target;
+    languageList.value = matches.find(o => o.value === current)?.value || matches[0]?.value || '';
+    $('noMatch').hidden = !!matches.length;
+    $('apply').disabled = !matches.length;
+  }
+  for (const id of ['primary', 'target']) {
+    $(id).onclick = () => {
+      editing = id;
+      $('languageTitle').textContent = id === 'primary' ? 'Langue principale' : 'Seconde langue';
+      $('search').value = '';
+      filterLanguages();
+      $('languages').showModal();
+      $('search').focus();
+    };
+  }
+  $('search').oninput = filterLanguages;
+  $('languages').querySelector('form').onsubmit = event => {
+    event.preventDefault();
+    const lang = languageList.value;
+    if (!names.has(lang)) return;
+    if (editing === 'primary') {
+      if (lang === target) target = primary;
+      primary = lang;
+    } else {
+      if (lang === primary) primary = target;
+      target = lang;
+    }
+    updatePair();
+    $('languages').close();
   };
-
-  const downloadJSON = (obj, namePrefix) => {
-    const blob = new Blob([JSON.stringify(obj, null, 2)], { type: 'application/json' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `${namePrefix}-${new Date().toISOString().replace(/[:.]/g, '-')}.json`;
-    document.body.appendChild(a);
-    a.click();
-    document.body.removeChild(a);
-    URL.revokeObjectURL(url);
+  $('swap').onclick = () => { [primary, target] = [target, primary]; updatePair(); };
+  $('settings').onclick = () => $('preferences').showModal();
+  document.querySelectorAll('.close').forEach(button => {
+    button.onclick = () => button.closest('dialog').close();
+  });
+  $('dismiss').onclick = () => { $('error').hidden = true; };
+  $('expand').onclick = async () => {
+    if (document.fullscreenElement) return document.exitFullscreen();
+    if (!view.classList.contains('expanded') && view.requestFullscreen) {
+      try { await view.requestFullscreen(); return; } catch {}
+    }
+    view.classList.toggle('expanded');
+    syncFullscreen();
   };
-
-  const showErrorMessage = (container, message) => {
-    if (!container) return;
-    container.querySelectorAll('.fr-alert--error').forEach(el => el.remove());
-
-    const errorDiv = document.createElement('div');
-    errorDiv.classList.add('fr-alert', 'fr-alert--error', 'fr-mt-2w');
-    errorDiv.setAttribute('role', 'alert');
-    errorDiv.style.padding = '0.5rem 1rem';
-    errorDiv.style.border = '1px solid red';
-    errorDiv.style.borderRadius = '4px';
-    errorDiv.textContent = message;
-    container.appendChild(errorDiv);
-    container.scrollTop = container.scrollHeight;
-  };
-
-  // =========================
-  // Config & Static Data
-  // =========================
-  const DOM = {
-    recordButton:        $('#recordButton'),
-    stopButton:          $('#stopButton'),
-    transcriptionResult: $('#transcriptionResult'),
-    langSelect:          $('#langSelect'),
-    primaryLangSelect:   $('#primaryLangSelect'),
-    primaryLangChips:    $$('.primary-lang-chip'),
-    enableTTS:           $('#toggleTTS'),
-    recordingIndicator:  $('#recordingIndicator'),
-    saveLogButton:       $('#saveLogButton'),
-  };
-
-  const SpeakerLabels = {
-    'af':'Spreker','am':'ተናጋሪ','ar':'المتحدث','az':'Danışan','be':'Выступоўца','bg':'Говорещ','bn':'বক্তা','bs':'Govornik',
-    'ca':'Parlant','ceb':'Tigsulti','cs':'Mluvčí','cy':'Siaradwr','da':'Taler','de':'Sprecher','el':'Ομιλητής','en':'Speaker',
-    'en-gb':'Speaker','eo':'Parolanto','es':'Hablante','et':'Kõneleja','fa':'گوینده','fi':'Puhuja','fr':'Locuteur','ga':'Cainteoir',
-    'gl':'Falante','gu':'વક્તા','ha':'Mai magana','haw':'ʻŌlelo','he':'דובר','hi':'वक्ता','hmn':'Tus hais lus','hr':'Govornik',
-    'ht':'Pale','hu':'Beszélő','hy':'Խոսնակ','id':'Pembicara','ig':'Onye na-ekwu okwu','is':'Ræðumaður','it':'Parlante','ja':'話者',
-    'jv':'Pambicara','ka':'მომხსენებელი','kk':'Сөйлеуші','km':'អ្នកនិយាយ','kn':'ಭಾಷಣಗಾರ','ko':'화자','ku':'Axivkar','ky':'Сүйлөөчү',
-    'la':'Orator','lb':'Spriecher','lo':'ຜູ້ສຽງ','lt':'Kalbėtojas','lv':'Runātājs','mg':'Mpandahateny','mi':'Kaikōrero','mk':'Говорник',
-    'ml':'സംഭാഷകൻ','mn':'Яригч','mr':'वक्ते','ms':'Penutur','mt':'Kelliem','my':'ပြောသူ','ne':'वक्ता','nl':'Spreker','no':'Taler',
-    'ny':'Wolankhula','pa':'ਵਕਤਾ','pl':'Mówca','ps':'ویناوال','pt':'Falante','ro':'Vorbitor','ru':'Говорящий','rw':'Umuvugizi',
-    'sd':'مقر','si':'කථිකයා','sk':'Rečník','sl':'Govorec','sm':'Failauga','sn':'Mutauri','so':'Afhayeen','sq':'Folës','sr':'Govornik',
-    'st':'Sebui','su':'Narasumber','sv':'Talare','sw':'Mzungumzaji','ta':'பேச்சாளர்','te':'వక్త','tg':'Суханрон','th':'ผู้พูด',
-    'tr':'Konuşmacı','uk':'Доповідач','ur':'مقرر','uz':'Nutq so‘zlovchi','vi':'Người nói','xh':'Umlingani','yi':'רעדנער',
-    'yo':'Asọye','zh-cn':'说话人','zh-tw':'說話者','zu':'Isikhulumi'
-  };
-
-  const Colors = [
-    'var(--text-default-info)', 'var(--text-default-success)',
-    'var(--text-default-warning)', 'var(--text-default-error)'
-  ];
-
-  const RuntimeConfig = window.TRANSLATE_RT_CONFIG || {};
-
-  const Net = {
-    UPLOAD_URL: RuntimeConfig.UPLOAD_URL || '/api/upload',
-    TTS_URL:    RuntimeConfig.TTS_URL || '/api/tts-proxy',
-    TTS_MODEL:  'gpt-4o-mini-tts',
-    TTS_VOICE:  'alloy',
-    TTS_TONE:   'Speak in a cheerful and positive tone.',
-    TTS_FORMAT: 'opus',
-  };
+  function syncFullscreen() {
+    const expanded = !!document.fullscreenElement || view.classList.contains('expanded');
+    $('expand').setAttribute('aria-pressed', String(expanded));
+    $('expand').textContent = expanded ? 'Réduire' : 'Plein écran';
+  }
+  document.addEventListener('fullscreenchange', syncFullscreen);
+  document.addEventListener('keydown', e => {
+    if (e.key === 'Escape' && !document.querySelector('dialog[open]')) {
+      view.classList.remove('expanded');
+      syncFullscreen();
+    }
+  });
+  function appearance() {
+    view.classList.toggle('face', $('face').checked);
+    view.classList.toggle('hide-original', !$('original').checked);
+    view.style.setProperty('--size', $('size').value + 'rem');
+  }
+  for (const id of ['face', 'original', 'size']) $(id).onchange = appearance;
 
   const Limits = {
-    MAX_MESSAGES: 65536,
-    MAX_BUFFER_LENGTH: 4,
-    minChunkDuration: 1500,
-    maxChunkDuration: 6500,
-    minSilenceMs: 1000,
-    minVoiceMs: 400,
-    minSpeechRms: 0.012,
-    minSpeechFrames: 6,
-    punctuationCheckMs: 3000,
-    punctuationSilenceMs: 300,
-    TTS_FLUSH_MS: 10000,
-    keepCurrentSpeakerMaxWords: 4,
+    minChunkDuration: 1000, maxChunkDuration: 6500, minSilenceMs: 700,
+    minVoiceMs: 250, minSpeechRms: .012, minSpeechFrames: 5,
   };
-
   const VADParams = {
     alphaLevel: 0.85,
     alphaNoise: 0.995,
@@ -126,200 +139,107 @@
     intervalMs: 50,
   };
 
-  // =========================
-  // State
-  // =========================
-  const State = {
-    mediaRecorder: null,
-    audioContext: null,
-    analyser: null,
-    dataArray: null,
-    stream: null,
-    audioChunks: [],
-    recordingStart: 0,
-    shouldRestartRecording: false,
-    isRestarting: false,
-    hadSpeechSinceResume: false,
-    lastChunkHadSpeech: false,
-    maxRmsSinceResume: 0,
-    totalSpeechFrames: 0,
-
-    // VAD
-    levelEMA: 0,
-    noiseFloor: VADParams.initNoiseFloor,
-    speechStartTime: 0,
-    silenceStart: 0,
-    isSpeech: false,
-    vadTimer: null,
-
-    // Diarisation / affichage
-    voiceIndex: new Map(),          // identifier -> confirmed voiceNumber
-    voiceCounter: 1,
-    textBuffer: '',
-    lastVoiceNumber: null,
-    flushTimeout: null,
-    fullTranscriptionLog: [],
-
-    // TTS
-    ttsQueue: [],
-    ttsInProgress: false,
-    currentAudio: null,
-
-    // Network
-    uploadInFlight: 0,
-  };
-
-  const resetVoiceIndexing = () => {
-    State.voiceIndex.clear();
-    State.voiceCounter = 1;
-    State.lastVoiceNumber = null;
-  };
-
-  // =========================
-  // Recorder
-  // =========================
   const Recorder = {
-    async initStream() {
-      if (State.audioContext) {
-        try { await State.audioContext.close(); } catch {}
-      }
-
-      if (State.stream) {
-        State.stream.getTracks().forEach(t => t.stop());
-      }
-
-      State.stream = await navigator.mediaDevices.getUserMedia({
-        audio: {
-          noiseSuppression: true,
-          echoCancellation: true,
-          autoGainControl: true,
-          channelCount: 1,
-          sampleRate: 48000
-        }
-      });
-
-      State.audioContext = new AudioContext();
-      State.analyser = State.audioContext.createAnalyser();
-      State.analyser.fftSize = 2048;
-      State.dataArray = new Float32Array(State.analyser.fftSize);
-
-      State.audioContext.createMediaStreamSource(State.stream).connect(State.analyser);
-    },
-
     async start() {
-      if (!navigator.mediaDevices?.getUserMedia || !window.MediaRecorder) {
-        alert('Navigateur non compatible.');
-        return;
+      if (State.starting || State.recording || State.closing || uploads.length) return;
+      cancelSpeech();
+      $('error').hidden = true;
+      State.starting = true;
+      status();
+      try {
+        if (!navigator.mediaDevices?.getUserMedia || !window.MediaRecorder) {
+          warn('Utilisez un navigateur compatible et une connexion HTTPS pour accéder au micro.');
+          return;
+        }
+        State.stream = await navigator.mediaDevices.getUserMedia({ audio: {
+          noiseSuppression: true, echoCancellation: true, autoGainControl: true,
+          channelCount: 1, sampleRate: { ideal: 16000 },
+        } });
+        const context = State.audioContext = new AudioContext();
+        await context.resume();
+        State.analyser = context.createAnalyser();
+        State.analyser.fftSize = 2048;
+        State.dataArray = new Float32Array(State.analyser.fftSize);
+        context.createMediaStreamSource(State.stream).connect(State.analyser);
+        const mimeType = ['audio/webm;codecs=opus', 'audio/ogg;codecs=opus']
+          .find(type => MediaRecorder.isTypeSupported(type));
+        const recorder = State.mediaRecorder = new MediaRecorder(State.stream,
+          mimeType ? { mimeType, audioBitsPerSecond: 32000 } : {});
+        const chunks = [];
+        recorder.ondataavailable = e => { if (e.data.size) chunks.push(e.data); };
+        recorder.onerror = () => { warn('Enregistrement interrompu. Relancez le micro.'); Recorder.stop(); };
+        State.stream.getAudioTracks()[0].onended = () => {
+          warn('Micro déconnecté. Vérifiez le périphérique.');
+          Recorder.stop();
+        };
+        recorder.onstop = () => {
+          if (recorder !== State.mediaRecorder) return;
+          const blob = new Blob(chunks.splice(0), { type: recorder.mimeType || 'audio/webm' });
+          if (State.send && blob.size) enqueueUpload(blob);
+          State.closing = false;
+          if (State.recording) {
+            try { Recorder.beginChunk(); }
+            catch { warn('Impossible de reprendre le micro.'); Recorder.stop(); }
+          }
+          status();
+        };
+        State.levelEMA = 0;
+        State.noiseFloor = VADParams.initNoiseFloor;
+        Recorder.beginChunk();
+        State.recording = true;
+      } catch (error) {
+        Recorder.release();
+        warn(error.name === 'NotAllowedError'
+          ? 'Accès refusé. Autorisez le microphone dans les paramètres du navigateur.'
+          : 'Micro indisponible. Vérifiez sa connexion et les autorisations du navigateur.');
+      } finally {
+        State.starting = false;
+        status();
       }
-
-      if (State.mediaRecorder && State.mediaRecorder.state !== 'inactive') {
-        return;
-      }
-
-      resetVoiceIndexing();
-      State.textBuffer = '';
-      State.ttsQueue = [];
-      State.ttsInProgress = false;
-      State.currentAudio = null;
-      State.isRestarting = false;
-
-      await Recorder.initStream();
-
-      const mimeType = getSupportedMimeType();
-      State.mediaRecorder = new MediaRecorder(State.stream, mimeType ? { mimeType } : {});
-      console.log('MediaRecorder mimeType :', State.mediaRecorder.mimeType);
-
-      State.audioChunks = [];
-      State.shouldRestartRecording = false;
-      State.hadSpeechSinceResume = false;
-      State.lastChunkHadSpeech = false;
+    },
+    beginChunk() {
+      State.send = false;
       VAD.resetSpeechTracking();
-
-      State.mediaRecorder.ondataavailable = (e) => {
-        if (e.data && e.data.size) State.audioChunks.push(e.data);
-      };
-
-      State.mediaRecorder.onstop = () => {
-        const shouldSend = State.lastChunkHadSpeech && State.audioChunks.length > 0;
-
-        if (shouldSend) {
-          const blob = new Blob(State.audioChunks, { type: State.mediaRecorder.mimeType || 'audio/webm' });
-          Network.sendAudio(blob);
-        }
-
-        State.audioChunks = [];
-
-        if (State.shouldRestartRecording) {
-          State.shouldRestartRecording = false;
-          setTimeout(() => Recorder.restart(), 0);
-        }
-      };
-
       State.mediaRecorder.start();
       State.recordingStart = now();
-      VAD.start();
-      UI.onRecordingState(true);
+      if (playing) Recorder.pause();
+      else VAD.start();
     },
-
-    stop() {
-      State.shouldRestartRecording = false;
-      State.isRestarting = false;
-
+    finishChunk() {
       VAD.stop();
-      VAD.resetSpeechTracking();
-
-      try {
-        if (State.mediaRecorder?.state !== 'inactive') {
-          State.mediaRecorder.stop();
-        }
-      } catch {}
-
-      if (State.audioContext) {
-        try { State.audioContext.close(); } catch {}
-      }
-
-      if (State.stream) {
-        State.stream.getTracks().forEach(t => t.stop());
-      }
-
-      TTS.cancelAll();
-      UI.onRecordingState(false);
+      if (State.mediaRecorder?.state === 'inactive') return;
+      State.send = VAD._shouldSendChunk();
+      State.closing = true;
+      State.mediaRecorder.stop();
     },
-
-    restart() {
-      if (!State.mediaRecorder) return;
-      if (State.isRestarting) return;
-
-      State.isRestarting = true;
-
-      try {
-        State.silenceStart = 0;
-        State.speechStartTime = 0;
-        State.isSpeech = false;
-        State.shouldRestartRecording = false;
-        State.hadSpeechSinceResume = false;
-        State.lastChunkHadSpeech = false;
-        VAD.resetSpeechTracking();
-
-        if (State.mediaRecorder.state === 'paused') {
-          State.mediaRecorder.resume();
-        } else if (State.mediaRecorder.state === 'inactive') {
-          State.mediaRecorder.start();
-        }
-
-        State.recordingStart = now();
-        VAD.start();
-      } catch (e) {
-        console.error('Recorder.restart error:', e);
-      } finally {
-        State.isRestarting = false;
+    release() {
+      State.stream?.getTracks().forEach(track => { track.onended = null; track.stop(); });
+      State.audioContext?.close().catch(() => {});
+      State.stream = State.audioContext = State.analyser = null;
+    },
+    stop() {
+      State.recording = false;
+      cancelSpeech();
+      if (State.mediaRecorder) Recorder.finishChunk();
+      Recorder.release();
+      status();
+    },
+    pause() {
+      if (State.mediaRecorder?.state !== 'recording') return;
+      VAD.stop();
+      State.pausedAt = now();
+      State.mediaRecorder.pause();
+    },
+    resume() {
+      if (!State.recording || State.mediaRecorder?.state !== 'paused') return;
+      const elapsed = now() - State.pausedAt;
+      for (const key of ['recordingStart', 'silenceStart', 'speechStartTime']) {
+        if (State[key]) State[key] += elapsed;
       }
-    }
+      State.mediaRecorder.resume();
+      VAD.start();
+    },
   };
-
-  // =========================
-  // VAD
-  // =========================
   const VAD = {
     start() {
       VAD.stop();
@@ -349,34 +269,16 @@
       return true;
     },
 
-    _stopAndRestartChunk() {
-      State.lastChunkHadSpeech = VAD._shouldSendChunk();
-      State.shouldRestartRecording = true;
-      VAD.stop();
-
-      try {
-        State.mediaRecorder.stop();
-      } catch {}
-
-      VAD.resetSpeechTracking();
-      State.silenceStart = 0;
-      State.speechStartTime = 0;
-      State.isSpeech = false;
-    },
-
     _tick() {
       if (!State.mediaRecorder || State.mediaRecorder.state !== 'recording') return;
       if (!State.analyser || !State.dataArray) return;
 
       State.analyser.getFloatTimeDomainData(State.dataArray);
 
-      let peak = 0;
       let sumSquares = 0;
 
       for (let i = 0; i < State.dataArray.length; i++) {
         const sample = State.dataArray[i];
-        const abs = Math.abs(sample);
-        if (abs > peak) peak = abs;
         sumSquares += sample * sample;
       }
 
@@ -395,7 +297,7 @@
         }
 
         State.silenceStart = 0;
-        State.maxRmsSinceResume = Math.max(State.maxRmsSinceResume, peak || rms);
+        State.maxRmsSinceResume = Math.max(State.maxRmsSinceResume, rms);
         State.totalSpeechFrames++;
 
         if (!State.hadSpeechSinceResume && (t - State.speechStartTime > Limits.minVoiceMs)) {
@@ -417,440 +319,232 @@
       }
 
       const chunkLongEnough = t - State.recordingStart > Limits.minChunkDuration;
-
-      if (!State.isSpeech && State.hadSpeechSinceResume && State.silenceStart && chunkLongEnough) {
-        const silenceDuration = t - State.silenceStart;
-
-        if (
-          silenceDuration >= Limits.punctuationSilenceMs &&
-          t - State.recordingStart >= Limits.punctuationCheckMs
-        ) {
-          VAD._stopAndRestartChunk();
-          return;
-        }
+      const silence = !State.isSpeech && State.hadSpeechSinceResume && State.silenceStart &&
+        t - State.silenceStart >= Limits.minSilenceMs;
+      if ((chunkLongEnough && silence) || t - State.recordingStart >= Limits.maxChunkDuration) {
+        Recorder.finishChunk();
       }
+    },
+  };
 
-      if (
-        !State.isSpeech &&
-        State.hadSpeechSinceResume &&
-        State.silenceStart &&
-        t - State.silenceStart > Limits.minSilenceMs &&
-        chunkLongEnough
-      ) {
-        VAD._stopAndRestartChunk();
+  // Keep completed results behind earlier jobs until the head settles.
+  const uploads = [];
+  let active = 0;
+  function enqueueUpload(blob) {
+    uploads.push({ blob, primary, target, diarize: $('diarize').checked });
+    if (uploads.length >= 8 && State.recording) {
+      Recorder.stop();
+      warn('Service ralenti. Micro arrêté pour terminer les traductions en attente.');
+    }
+    pump();
+  }
+  function pump() {
+    while (uploads[0]?.done) {
+      const job = uploads.shift();
+      if (job.error) warn(job.error);
+      else render(job);
+    }
+    for (const job of uploads) {
+      if (active >= 2) break;
+      if (job.started) continue;
+      job.started = true;
+      active++;
+      upload(job).finally(() => {
+        job.done = true;
+        active--;
+        pump();
+      });
+    }
+    status();
+  }
+  async function upload(job) {
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 120000);
+    try {
+      const data = new FormData();
+      const ext = job.blob.type.includes('ogg') ? 'ogg' : job.blob.type.includes('mp4') ? 'mp4' : 'webm';
+      data.append('file', job.blob, 'record.' + ext);
+      data.append('primary_lang', job.primary);
+      data.append('target_lang', job.target);
+      data.append('conversation', 'true');
+      data.append('diarize', String(job.diarize));
+      const response = await fetch(config.UPLOAD_URL || '/api/upload', {
+        method: 'POST', headers: { 'X-Translate-RT': '1' }, body: data, signal: controller.signal,
+      });
+      if (!response.ok) {
+        job.error = 'Segment non traduit (HTTP ' + response.status + '). Vérifiez le service.';
         return;
       }
-
-      if (t - State.recordingStart >= Limits.maxChunkDuration) {
-        VAD._stopAndRestartChunk();
-      }
+      job.result = await response.json();
+    } catch {
+      job.error = 'Segment non traduit. Vérifiez la connexion au service.';
+    } finally {
+      clearTimeout(timeout);
+      job.blob = null;
     }
+  }
+
+  const speech = [];
+  let current = null;
+  let playing = false;
+  function cancelSpeech() {
+    speech.length = 0;
+    if (current) {
+      current.controller.abort();
+      finishSpeech(current);
+    }
+  }
+  function finishSpeech(task) {
+    if (current !== task) return;
+    current = null;
+    clearTimeout(task.timeout);
+    if (task.url) URL.revokeObjectURL(task.url);
+    if (task.audio) {
+      task.audio.onended = task.audio.onerror = null;
+      task.audio.pause();
+    }
+    task.row.classList.remove('playing');
+    task.row.querySelector('.replay').textContent = 'Écouter';
+    playing = false;
+    Recorder.resume();
+    status();
+    nextSpeech();
+  }
+  async function nextSpeech() {
+    if (current || !speech.length) return;
+    const task = current = speech.shift();
+    task.controller = new AbortController();
+    task.timeout = setTimeout(() => task.controller.abort(), 30000);
+    function failed() {
+      if (current !== task) return;
+      warn('Lecture indisponible. Vous pouvez réessayer avec le bouton Écouter.');
+      finishSpeech(task);
+    }
+    try {
+      const response = await fetch(config.TTS_URL || '/api/tts-proxy', {
+        method: 'POST', signal: task.controller.signal,
+        headers: { 'Content-Type': 'application/json', 'X-Translate-RT': '1' },
+        body: JSON.stringify({ model: 'gpt-4o-mini-tts', voice: 'alloy', response_format: 'opus', input: task.text }),
+      });
+      if (!response.ok) throw new Error('TTS');
+      const blob = await response.blob();
+      if (current !== task) return;
+      clearTimeout(task.timeout);
+      task.url = URL.createObjectURL(blob);
+      task.audio = new Audio(task.url);
+      task.audio.onended = () => finishSpeech(task);
+      task.audio.onerror = failed;
+      task.timeout = setTimeout(failed, 120000);
+      playing = true;
+      Recorder.pause();
+      task.row.classList.add('playing');
+      task.row.querySelector('.replay').textContent = 'Arrêter';
+      status();
+      await task.audio.play();
+    } catch { failed(); }
+  }
+  tts.checked = read('ttsEnabled') === 'true';
+  tts.onchange = () => {
+    save('ttsEnabled', tts.checked);
+    if (!tts.checked) cancelSpeech();
   };
 
-  // =========================
-  // Réseau
-  // =========================
-  const Network = {
-    async sendAudio(blob) {
-      State.uploadInFlight++;
+  function translationFor(result, primary, target) {
+    const original = String(result?.transcription || '').trim();
+    if (!original || result.diarization?.noise) return null;
+    const source = result.detected_lang || 'und';
+    const output = source === primary ? target : primary;
+    const translated = (source !== output && result['translation_' + output]) || original;
+    return { original, translated, source, output, ttsText: translated !== original ? translated : null };
+  }
+
+  function child(parent, tag, text, className) {
+    const element = document.createElement(tag);
+    element.textContent = text;
+    if (className) element.className = className;
+    parent.appendChild(element);
+    return element;
+  }
+  const nearBottom = () => log.scrollHeight - log.clientHeight - log.scrollTop < 36;
+  $('latest').onclick = () => { log.scrollTop = log.scrollHeight; $('latest').hidden = true; };
+  log.onscroll = () => { if (nearBottom()) $('latest').hidden = true; };
+
+  function render({ result, primary, target }) {
+    const message = translationFor(result, primary, target);
+    if (!message) return;
+    const { original, translated, source, output, ttsText } = message;
+    const id = result.diarization?.identifier;
+    if (id && !voices.has(id)) {
+      if (voices.size >= 5000) voices.delete(voices.keys().next().value);
+      voices.set(id, nextVoice++);
+    }
+    const speaker = id ? 'Locuteur ' + voices.get(id) : '';
+    const follow = nearBottom();
+    const row = document.createElement('article');
+    row.className = output === target ? 'message outgoing' : 'message';
+    const meta = child(row, 'div', '', 'meta');
+    const direction = (source === 'und' ? '?' : source.toUpperCase()) +
+      (ttsText ? ' → ' + output.toUpperCase() : ' · Original');
+    child(meta, 'span', speaker ? speaker + ' · ' + direction : direction);
+    const copy = child(meta, 'button', 'Copier');
+    copy.onclick = async () => {
       try {
-        const ext =
-          blob.type.includes('webm') ? 'webm' :
-          blob.type.includes('ogg')  ? 'ogg'  :
-          blob.type.includes('opus') ? 'ogg'  :
-          'bin';
-
-        const fd = new FormData();
-        fd.append('file', blob, `record.${ext}`);
-        fd.append('target_lang', DOM.langSelect?.value || 'fr');
-        fd.append('primary_lang', DOM.primaryLangSelect?.value || 'fr');
-
-        const res = await fetch(Net.UPLOAD_URL, {
-          method: 'POST',
-          headers: { 'X-Translate-RT': '1' },
-          body: fd
-        });
-
-        if (!res.ok) {
-          throw new Error(`Erreur API: ${res.status}`);
-        }
-
-        const json = await res.json();
-        Transcription.onResult(json);
-      } catch (e) {
-        console.error('Erreur upload audio:', e);
-        showErrorMessage(DOM.transcriptionResult, 'Erreur réseau : ' + (e.message || 'inconnue'));
-      } finally {
-        State.uploadInFlight = Math.max(0, State.uploadInFlight - 1);
-      }
-    },
-
-    async ttsSpeak(text, onStart, onEnd, onError) {
-      const payload = {
-        model: Net.TTS_MODEL,
-        input: text,
-        voice: Net.TTS_VOICE,
-        instructions: Net.TTS_TONE,
-        response_format: Net.TTS_FORMAT
-      };
-
-      try {
-        if (State.mediaRecorder?.state === 'recording') {
-          VAD.stop();
-          State.mediaRecorder.pause();
-        }
-
-        const headers = { 'Content-Type': 'application/json', 'X-Translate-RT': '1' };
-
-        const response = await fetch(Net.TTS_URL, {
-          method: 'POST',
-          headers,
-          body: JSON.stringify(payload)
-        });
-
-        if (!response.ok) {
-          throw new Error(`TTS: ${response.status} ${response.statusText}`);
-        }
-
-        const audioBlob = await response.blob();
-        const audioUrl = URL.createObjectURL(audioBlob);
-        const audio = new Audio(audioUrl);
-        State.currentAudio = audio;
-
-        onStart?.();
-
-        audio.addEventListener('ended', () => {
-          URL.revokeObjectURL(audioUrl);
-          if (State.currentAudio === audio) State.currentAudio = null;
-          onEnd?.();
-        });
-
-        audio.addEventListener('error', () => {
-          URL.revokeObjectURL(audioUrl);
-          if (State.currentAudio === audio) State.currentAudio = null;
-          onError?.(new Error('Audio playback failed'));
-        });
-
-        await audio.play();
-      } catch (err) {
-        console.error('Erreur TTS:', err);
-        if (State.currentAudio) {
-          try {
-            State.currentAudio.pause();
-            State.currentAudio.src = '';
-          } catch {}
-          State.currentAudio = null;
-        }
-        onError?.(err);
-      }
+        await navigator.clipboard.writeText(translated);
+        copy.textContent = 'Copié';
+        setTimeout(() => { copy.textContent = 'Copier'; }, 1600);
+      } catch { warn('Copie indisponible. Sélectionnez le texte pour le copier.'); }
+    };
+    const replay = child(meta, 'button', 'Écouter', 'replay');
+    replay.onclick = () => {
+      const stop = current?.row === row;
+      cancelSpeech();
+      if (!stop) { speech.push({ text: translated, row }); nextSpeech(); }
+    };
+    const text = child(row, 'p', translated, 'text');
+    text.lang = ttsText ? output : source;
+    text.dir = 'auto';
+    if (ttsText) {
+      const detail = child(row, 'p', original, 'source');
+      detail.lang = source;
+      detail.dir = 'auto';
     }
-  };
-
-  // =========================
-  // TTS Queue
-  // =========================
-  const TTS = {
-    enqueue(phrase, domElement) {
-      if (!DOM.enableTTS?.checked || !phrase) return;
-      State.ttsQueue.push({ phrase, element: domElement });
-      TTS._process();
-    },
-
-    _process() {
-      if (State.ttsInProgress || State.ttsQueue.length === 0) return;
-      const { phrase, element } = State.ttsQueue.shift();
-      TTS._speak(phrase, element);
-    },
-
-    _speak(text, element) {
-      if (State.ttsInProgress) return;
-      State.ttsInProgress = true;
-
-      const onStart = () => {
-        element?.classList.add('tts-current');
-      };
-
-      const onEnd = () => {
-        State.ttsInProgress = false;
-        element?.classList.remove('tts-current');
-        Recorder.restart();
-        TTS._process();
-      };
-
-      const onError = () => {
-        State.ttsInProgress = false;
-        element?.classList.remove('tts-current');
-        Recorder.restart();
-        TTS._process();
-      };
-
-      Network.ttsSpeak(text, onStart, onEnd, onError);
-    },
-
-    cancelAll() {
-      State.ttsQueue = [];
-      State.ttsInProgress = false;
-
-      if (State.currentAudio) {
-        try {
-          State.currentAudio.pause();
-          State.currentAudio.src = '';
-        } catch {}
-        State.currentAudio = null;
-      }
-
-      document.querySelectorAll('.tts-current').forEach(el => el.classList.remove('tts-current'));
+    $('empty').hidden = true;
+    if (log.childElementCount >= 300) log.firstElementChild.remove();
+    log.appendChild(row);
+    if (follow) $('latest').onclick();
+    else $('latest').hidden = false;
+    history.push({ speaker, translated, original, phrase: ttsText ? translated + ' (' + original + ')' : original,
+      timestamp: new Date().toISOString(), source, output });
+    if (history.length > 5000) history.shift();
+    if (State.recording && tts.checked && ttsText) {
+      if (speech.length >= 5) warn('Retard de lecture. Utilisez Écouter pour ce message.');
+      else { speech.push({ text: translated, row }); nextSpeech(); }
     }
+  }
+
+  $('clear').onclick = () => {
+    if (history.length && !confirm('Effacer la conversation et son historique d’export ?')) return;
+    cancelSpeech();
+    log.replaceChildren();
+    history.length = 0;
+    voices.clear();
+    nextVoice = 1;
+    $('empty').hidden = false;
+    $('latest').hidden = $('error').hidden = true;
+    $('preferences').close();
+    status();
   };
-
-  // =========================
-  // Transcription rendering
-  // =========================
-  const Transcription = {
-    resetFlushTimer() {
-      if (State.flushTimeout) clearTimeout(State.flushTimeout);
-
-      State.flushTimeout = setTimeout(() => {
-        if (State.textBuffer && State.textBuffer.trim().length > 0) {
-          State.textBuffer = '';
-        }
-      }, Limits.TTS_FLUSH_MS);
-    },
-
-    _resolveVoiceNumber(identifier, transcription) {
-      const wordCount = countWords(transcription);
-
-      // Déjà connu → garder le mapping confirmé
-      if (identifier && State.voiceIndex.has(identifier)) {
-        return State.voiceIndex.get(identifier);
-      }
-
-      // Si identifiant absent, on reste sur le locuteur courant si possible
-      if (!identifier) {
-        if (State.lastVoiceNumber !== null) return State.lastVoiceNumber;
-        return State.voiceCounter++;
-      }
-
-      // Petit fragment → affichage temporaire sans figer le mapping
-      if (
-        State.lastVoiceNumber !== null &&
-        wordCount > 0 &&
-        wordCount <= Limits.keepCurrentSpeakerMaxWords
-      ) {
-        return State.lastVoiceNumber;
-      }
-
-      // Vraie nouvelle phrase → on confirme un nouveau mapping
-      const voiceNumber = State.voiceCounter++;
-      State.voiceIndex.set(identifier, voiceNumber);
-      return voiceNumber;
-    },
-
-    onResult(result) {
-      if (result?.diarization?.noise) return;
-
-      const transcription = safeText(result?.transcription || '').trim();
-      if (!transcription) return;
-
-      const rawIdentifier = result?.diarization?.identifier;
-      const identifier = rawIdentifier ? String(rawIdentifier).slice(-4) : '';
-
-      const targetLang = DOM.langSelect?.value || 'fr';
-      const primaryLang = DOM.primaryLangSelect?.value || 'fr';
-
-      // Primary-language speech goes to the destination; every other language
-      // goes to the primary language, including an unidentified source.
-      const outputLang = result.detected_lang === primaryLang ? targetLang : primaryLang;
-      const tradKeys = result.detected_lang === outputLang
-        ? [] : [`translation_${outputLang}`];
-      const translated = tradKeys.map(k => result?.[k]).find(Boolean) || transcription;
-
-      const phraseForTTS = (translated && translated !== transcription) ? translated : null;
-      const voiceNumber = Transcription._resolveVoiceNumber(identifier, transcription);
-
-      if (voiceNumber == null) return;
-      State.lastVoiceNumber = voiceNumber;
-
-      Transcription._pushToDom({
-        translated,
-        original: transcription,
-        voiceNumber,
-        ttsText: phraseForTTS
-      });
-
-      Transcription.resetFlushTimer();
-    },
-
-    _pushToDom({ translated, original, voiceNumber, ttsText }) {
-      if (!DOM.transcriptionResult) return;
-
-      while (DOM.transcriptionResult.childNodes.length >= Limits.MAX_MESSAGES) {
-        DOM.transcriptionResult.removeChild(DOM.transcriptionResult.firstChild);
-      }
-
-      const color = Colors[(voiceNumber - 1) % Colors.length] || '#000';
-      const lang = DOM.primaryLangSelect?.value || 'en';
-      const label = SpeakerLabels[lang] || 'Speaker';
-
-      const msgDiv = document.createElement('div');
-      msgDiv.style.marginBottom = '5px';
-      msgDiv.classList.add('tts-line');
-
-      const strong = document.createElement('strong');
-      strong.style.color = color;
-      strong.textContent = `${label} ${voiceNumber}:`;
-      msgDiv.appendChild(strong);
-      appendText(msgDiv, ' ');
-
-      if (ttsText) {
-        appendText(msgDiv, translated);
-
-        const span = document.createElement('span');
-        span.style.opacity = '0.65';
-        span.textContent = ` (${original})`;
-        msgDiv.appendChild(span);
-      } else {
-        appendText(msgDiv, original);
-      }
-
-      setTimeout(() => {
-        DOM.transcriptionResult.appendChild(msgDiv);
-        DOM.transcriptionResult.scrollTop = DOM.transcriptionResult.scrollHeight;
-      }, 0);
-
-      State.fullTranscriptionLog.push({
-        speaker: `${label} ${voiceNumber}`,
-        translated: translated || '',
-        original: original || '',
-        phrase: ttsText ? `${translated} (${original})` : original,
-        timestamp: new Date().toISOString()
-      });
-
-      if (DOM.enableTTS?.checked && ttsText) {
-        TTS.enqueue(ttsText, msgDiv);
-      }
-    }
+  $('saveLogButton').onclick = () => {
+    const blob = new Blob([JSON.stringify(history, null, 2)], { type: 'application/json' });
+    const link = document.createElement('a');
+    link.href = URL.createObjectURL(blob);
+    link.download = 'transcription-' + Date.now() + '.json';
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(link.href), 1000);
   };
-
-  // =========================
-  // UI
-  // =========================
-  const UI = {
-    init() {
-      UI._syncPrimaryLanguageOptions();
-
-      DOM.primaryLangChips.forEach(chip => chip.addEventListener('click', () => {
-        if (!DOM.primaryLangSelect) return;
-        DOM.primaryLangSelect.value = chip.dataset.lang;
-        UI._highlightPrimaryChip();
-        DOM.primaryLangSelect.dispatchEvent(new Event('change'));
-      }));
-
-      if (DOM.primaryLangSelect) {
-        DOM.primaryLangSelect.addEventListener('change', UI._highlightPrimaryChip);
-
-        const saved = localStorage.getItem('primaryLang');
-        if (saved) DOM.primaryLangSelect.value = saved;
-
-        UI._highlightPrimaryChip();
-
-        DOM.primaryLangSelect.addEventListener('change', e => {
-          localStorage.setItem('primaryLang', e.target.value);
-        });
-      }
-
-      if (DOM.recordButton && DOM.stopButton && DOM.recordingIndicator) {
-        const mo = new MutationObserver(UI._updateRecordingIndicator);
-        [DOM.recordButton, DOM.stopButton].forEach(btn => {
-          mo.observe(btn, { attributes: true });
-        });
-        UI._updateRecordingIndicator();
-      }
-
-      if (DOM.enableTTS) {
-        const savedTTS = localStorage.getItem('ttsEnabled');
-        if (savedTTS !== null) DOM.enableTTS.checked = savedTTS === 'true';
-
-        DOM.enableTTS.addEventListener('change', (e) => {
-          localStorage.setItem('ttsEnabled', e.target.checked);
-          if (!e.target.checked) TTS.cancelAll();
-        });
-      }
-
-      const chips = $$('.lang-chip');
-      chips.forEach(chip => chip.addEventListener('click', () => {
-        if (!DOM.langSelect) return;
-        DOM.langSelect.value = chip.dataset.lang;
-        UI._highlightLangChips();
-        DOM.langSelect.dispatchEvent(new Event('change'));
-      }));
-
-      if (DOM.langSelect) {
-        DOM.langSelect.addEventListener('change', UI._highlightLangChips);
-        UI._highlightLangChips();
-      }
-
-      DOM.saveLogButton?.addEventListener('click', () => {
-        downloadJSON(State.fullTranscriptionLog, 'transcription');
-      });
-    },
-
-    _syncPrimaryLanguageOptions() {
-      if (!DOM.primaryLangSelect || !DOM.langSelect) return;
-      const currentPrimary = DOM.primaryLangSelect.value || 'fr';
-
-      DOM.primaryLangSelect.replaceChildren(
-        ...Array.from(DOM.langSelect.options, option => option.cloneNode(true))
-      );
-
-      if ([...DOM.primaryLangSelect.options].some(o => o.value === currentPrimary)) {
-        DOM.primaryLangSelect.value = currentPrimary;
-      } else {
-        DOM.primaryLangSelect.value = 'fr';
-      }
-    },
-
-    _highlightPrimaryChip() {
-      if (!DOM.primaryLangSelect) return;
-      DOM.primaryLangChips.forEach(c => {
-        c.classList.toggle('selected', DOM.primaryLangSelect.value === c.dataset.lang);
-      });
-    },
-
-    _highlightLangChips() {
-      if (!DOM.langSelect) return;
-      document.querySelectorAll('.lang-chip').forEach(c => {
-        c.classList.toggle('selected', DOM.langSelect.value === c.dataset.lang);
-      });
-    },
-
-    _updateRecordingIndicator() {
-      if (!DOM.recordButton || !DOM.stopButton || !DOM.recordingIndicator) return;
-
-      const isRecording = DOM.recordButton.disabled && !DOM.stopButton.disabled;
-      DOM.recordingIndicator.classList.toggle('active', isRecording);
-
-      DOM.recordButton.textContent = isRecording
-        ? 'Enregistrement en cours...'
-        : "Commencer l'enregistrement";
-
-      DOM.recordButton.classList.toggle('fr-btn--secondary', isRecording);
-    },
-
-    onRecordingState(isRecording) {
-      if (DOM.recordButton) DOM.recordButton.disabled = isRecording;
-      if (DOM.stopButton) DOM.stopButton.disabled = !isRecording;
-      DOM.recordButton?.classList.toggle('recording-active', isRecording);
-      UI._updateRecordingIndicator();
-    }
-  };
-
-  // =========================
-  // Events
-  // =========================
-  document.addEventListener('DOMContentLoaded', () => {
-    UI.init();
-    DOM.recordButton?.addEventListener('click', Recorder.start);
-    DOM.stopButton?.addEventListener('click', Recorder.stop);
-  });
+  mic.onclick = () => State.recording ? Recorder.stop() : Recorder.start();
+  window.addEventListener('offline', () => warn('Connexion interrompue. Vérifiez votre réseau.'));
+  updatePair();
+  appearance();
+  status();
 })();

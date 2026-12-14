@@ -21,6 +21,42 @@ and speech in any other language is translated to the primary.
 Speech in an unidentified language also uses the primary. Display and
 TTS use the same translation; if it is missing, the original text is displayed.
 
+## Conversation mode
+
+Choose the two languages and start the microphone. The arrows swap the pair.
+The browser remembers both languages and the automatic speech preference.
+Automatic speech and speaker recognition start off for new users. Individual
+messages can be copied or played on demand. Spoken playback pauses capture,
+but waiting for synthesis does not. Stop closes the microphone immediately
+and lets pending text finish before another session starts.
+
+Options include larger text, hidden originals, a face-to-face view that rotates
+messages going to the second language, export and clear. The view retains
+300 messages and the in-memory JSON export retains the latest 5,000 across
+recording sessions until cleared or reloaded. Export before reaching that limit.
+When reading older messages, use the jump button to follow the conversation again.
+
+The browser requests mono audio at an ideal 16 kHz and prefers Opus at
+32 kbps. Actual settings depend on the browser and device. Segments close
+after 700 ms of detected silence (minimum segment 1 s) or at 6.5 s. Stop
+also sends shorter voice-qualified clips. Two uploads can run concurrently.
+At eight outstanding segments (including results waiting for earlier ones),
+capture stops with a warning and the queue drains in order.
+
+**Rollout:** update the API first. The browser sends multipart fields
+`conversation=true` and `diarize=false` unless speaker recognition is enabled.
+Conversation mode accepts nonempty short clips below the legacy 16,000-byte
+threshold and requests only the displayed translation. Two-letter ASR
+language codes take priority over text detection in this mode. Existing clients
+omitting the flags retain the original filter, translations and diarization.
+A legacy backend may silently ignore short low-bitrate recordings.
+
+For disconnected installations, copy the contents of the official
+`@gouvfr/dsfr@1.11.2` distribution's `dist/` directory (including fonts and
+artwork) to `static/dsfr/` before building or mount it read-only there.
+Flask uses local CSS when `static/dsfr/dsfr.min.css` exists. Otherwise the
+pinned CDN stylesheet is used. Interactive controls require no DSFR JavaScript.
+
 ## Quick start
 
 ```bash
@@ -157,6 +193,17 @@ python -m pytest -q api-translate-rt/tests
 node --test tests/frontend.test.cjs
 ```
 
+For an optional local browser check, install Playwright in the test environment
+and run the following from the repository root with frontend auth disabled.
+The test uses synthetic audio, real MediaRecorder and mocked network/playback.
+It blocks external assets. Set `CHROMIUM_PATH` to use an existing executable.
+
+```bash
+python -m pip install playwright
+python -m playwright install chromium
+python tests/check_conversation.py
+```
+
 CI runs regression tests, basic Python lint, a dependency audit, Gitleaks and a
 container build/Trivy scan. Enable the versioned local secret hook with
 `pre-commit install` after installing pre-commit. Dependency lockfiles contain
@@ -237,5 +284,5 @@ to Nginx. Backend direct documentation is separate from the frontend CSP.
 
 Configure the real disclosure contact and expiration described in SECURITY.md to
 publish security.txt; no owner contact is fabricated. The PWA display mode is
-unchanged. Copying language options uses cloned DOM nodes instead of innerHTML.
+unchanged. Language search reuses existing option nodes without parsing HTML.
 These controls do not constitute an RGAA audit or a production homologation.

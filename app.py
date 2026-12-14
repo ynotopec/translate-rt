@@ -1,5 +1,7 @@
 import argparse
 import os
+from pathlib import Path
+from threading import local
 
 import requests
 from flask import Flask, jsonify, render_template, request
@@ -28,6 +30,19 @@ app.config['MAX_CONTENT_LENGTH'] = int(os.getenv('MAX_REQUEST_BYTES', str(12 * 1
 configure_security(app)
 
 
+_worker = local()
+
+
+def _post_upstream(url, **kwargs):
+    # Reuse connections on threaded WSGI workers without sharing client state.
+    if not hasattr(_worker, 'session'):
+        _worker.session = requests.Session()
+    try:
+        return _worker.session.post(url, **kwargs)
+    finally:
+        _worker.session.cookies.clear()
+
+
 @app.post('/api/<operation>')
 def proxy_api(operation):
     paths = {'upload': '/upload', 'tts-proxy': '/tts-proxy', 'translate-text': '/translate-text'}
@@ -52,7 +67,7 @@ def proxy_api(operation):
         return jsonify(detail='URL du service backend non configurée : définir TRANSLATE_RT_API_BASE'), 503
     url = endpoint_override or _join_url(api_base, paths[operation])
     try:
-        response = requests.post(url, data=request.get_data(), headers=headers, timeout=(5, float(os.getenv('PROXY_READ_TIMEOUT', '120'))))
+        response = _post_upstream(url, data=request.get_data(), headers=headers, timeout=(5, float(os.getenv('PROXY_READ_TIMEOUT', '120'))))
     except requests.Timeout:
         return jsonify(detail='Délai du service dépassé'), 504
     except requests.RequestException:
@@ -65,6 +80,7 @@ def proxy_api(operation):
 def index():
     return render_template(
         'index.html',
+        local_dsfr=(Path(app.static_folder) / 'dsfr' / 'dsfr.min.css').is_file(),
         translate_rt_config={
             'UPLOAD_URL': '/api/upload',
             'TTS_URL': '/api/tts-proxy',
