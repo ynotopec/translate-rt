@@ -72,7 +72,7 @@ def run(browser):
         page.wait_for_timeout(200)
         assert page.evaluate('requests.length') == min(i + 1, 2)
     assert page.evaluate("requests[0].init.body.get('file').size") > 0
-    assert page.evaluate("requests[0].init.body.get('diarize')") == 'false'
+    assert page.evaluate("requests[0].init.body.get('diarize')") == 'true'
     page.evaluate("requests[1].reply({transcription:'Dos', detected_lang:'es', translation_fr:'Deux'})")
     page.wait_for_function('requests.length === 3')
     expect(page.locator('.message')).to_have_count(0)
@@ -87,7 +87,7 @@ def run(browser):
     page.wait_for_function('requests.length === 5')
     assert page.evaluate('plays') == 0
     page.evaluate("requests[4].reply({transcription:'Fin', detected_lang:'fr', translation_es:'Final'})")
-    page.evaluate('requests[2].reply({})')
+    page.evaluate('requests[2].reply({transcription:"Bruit", diarization:{noise:true}})')
     expect(page.locator('.text')).to_have_text(['Uno', 'Deux', 'Final'])
     expect(page.locator('#status')).to_have_text('Micro arrêté')
     page.click('#settings')
@@ -99,6 +99,17 @@ def run(browser):
     page.once('dialog', lambda dialog: dialog.accept())
     page.click('#clear')
     expect(page.locator('.message')).to_have_count(0)
+    page.click('#settings')
+    page.uncheck('#diarize')
+    page.click('#preferences .close')
+    page.click('#recordButton')
+    expect(page.locator('#status')).to_have_text('À l’écoute')
+    page.wait_for_timeout(800)
+    page.click('#recordButton')
+    page.wait_for_function('requests.length === 6')
+    assert page.evaluate("requests[5].init.body.get('diarize')") == 'false'
+    page.evaluate('requests[5].reply({})')
+    expect(page.locator('#status')).to_have_text('Micro arrêté')
     assert not errors, errors
     page.close()
 
