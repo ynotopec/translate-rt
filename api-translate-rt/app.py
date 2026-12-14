@@ -3,7 +3,7 @@ import os
 import re
 from concurrent.futures import ThreadPoolExecutor
 from io import BytesIO
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Literal, Optional
 from urllib.parse import urlsplit
 
 import requests
@@ -599,7 +599,7 @@ def upload(
     target_lang: str = Form('fr', max_length=35, pattern=r'^[A-Za-z]{2,3}(?:-[A-Za-z0-9]{2,8})*$'),
     primary_lang: str = Form('fr', max_length=35, pattern=r'^[A-Za-z]{2,3}(?:-[A-Za-z0-9]{2,8})*$'),
     conversation: bool = Form(False),
-    diarize: bool = Form(True),
+    diarize: Literal['true', 'false'] = Form('true'),
 ) -> Dict[str, Any]:
     if not file:
         raise HTTPException(status_code=400, detail='No file provided')
@@ -641,7 +641,7 @@ def upload(
             primary_lang,
             target_lang,
             conversation=conversation,
-            diarize=diarize,
+            diarize=diarize == 'true',
         )
     except HTTPException:
         raise

@@ -35,7 +35,7 @@ def test_authentication_on_frontend_and_proxy(monkeypatch):
     assert client.get('/').status_code == 401
     assert client.get('/', headers=credentials('wrong')).status_code == 401
     assert client.get('/', headers=credentials()).status_code == 200
-    with patch.object(frontend.requests, 'post', return_value=Mock(
+    with patch.object(frontend.requests.Session, 'post', return_value=Mock(
         content=b'{}', status_code=200, headers={'Content-Type': 'application/json'})
     ) as post:
         assert client.post('/api/upload', headers={'X-Translate-RT': '1'}).status_code == 401
@@ -77,7 +77,7 @@ def test_https_public_origin_behind_http_proxy(monkeypatch):
     monkeypatch.setenv('FRONTEND_PUBLIC_ORIGIN', 'https://app.example.com')
     monkeypatch.setenv('TRANSLATE_RT_API_BASE', 'https://api-app.example.com')
     client = frontend.app.test_client()
-    with patch.object(frontend.requests, 'post', return_value=Mock(content=b'{}', status_code=200, headers={})) as post:
+    with patch.object(frontend.requests.Session, 'post', return_value=Mock(content=b'{}', status_code=200, headers={})) as post:
         response = client.post('/api/upload', base_url='http://internal:5000', headers={
             'Origin': 'https://app.example.com', 'X-Translate-RT': '1'})
         assert response.status_code == 200
@@ -91,7 +91,7 @@ def test_blank_origin_and_untrusted_forwarded_headers(monkeypatch):
     monkeypatch.setenv('FRONTEND_AUTH_MODE', 'none')
     monkeypatch.setenv('FRONTEND_PUBLIC_ORIGIN', '')
     client = frontend.app.test_client()
-    with patch.object(frontend.requests, 'post', return_value=Mock(content=b'{}', status_code=200, headers={})):
+    with patch.object(frontend.requests.Session, 'post', return_value=Mock(content=b'{}', status_code=200, headers={})):
         assert client.post('/api/upload', base_url='http://localhost', headers={
             'Origin': 'http://localhost', 'X-Translate-RT': '1'}).status_code == 200
     assert 'Strict-Transport-Security' not in client.get('/', headers={'X-Forwarded-Proto': 'https'}).headers
@@ -120,7 +120,7 @@ def test_public_default_allows_frontend_and_proxy_without_login(monkeypatch):
         assert response.status_code == 200
         assert 'WWW-Authenticate' not in response.headers
         assert 'fixture-backend-token' not in response.text
-    with patch.object(frontend.requests, 'post', return_value=Mock(
+    with patch.object(frontend.requests.Session, 'post', return_value=Mock(
         content=b'{}', status_code=200, headers={'Content-Type': 'application/json'})
     ) as post:
         for path in ['/api/upload', '/api/tts-proxy']:
