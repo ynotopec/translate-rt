@@ -429,6 +429,9 @@ def process_audio_chunk(
     data: bytes,
     primary_lang: str,
     target_lang: str,
+    *,
+    conversation: bool = False,
+    diarize: bool = True,
 ) -> Dict[str, Any]:
     """Run the audio pipeline while overlapping independent provider calls.
 
@@ -437,7 +440,10 @@ def process_audio_chunk(
     ``max(diarization, transcription + translation)`` instead of the sum of
     diarization and translation.
     """
-    diarization_future = io_pool.submit(call_diarization, filename, content_type, data, target_lang)
+    diarization_future = (
+        io_pool.submit(call_diarization, filename, content_type, data, target_lang)
+        if diarize else None
+    )
 
     try:
         # The synchronous route already runs in a Starlette worker thread, so
@@ -445,7 +451,8 @@ def process_audio_chunk(
         whisper_payload = call_whisper(filename, content_type, data) or {}
     except Exception:
         # Do not leave work associated with a failed request running.
-        diarization_future.result()
+        if diarization_future is not None:
+            diarization_future.result()
         raise
 
     transcription = _normalize_text(whisper_payload.get('text', ''))
@@ -457,16 +464,22 @@ def process_audio_chunk(
     translations: Dict[str, str] = {}
     try:
         if transcription and transcription.lower() not in FILTER_NORMALIZED:
-            detected_lang = detect_language(transcription)
-            translations = build_translations(
-                transcription,
-                detected_lang,
-                primary_lang,
-                target_lang,
-            )
+            # Some providers return a full language name. Only use explicit
+            # two-letter codes here, otherwise keep the existing detector.
+            hint = whisper_payload.get('language')
+            if conversation and isinstance(hint, str) and re.fullmatch(r'[A-Za-z]{2}', hint):
+                detected_lang = hint.lower()
+            else:
+                detected_lang = detect_language(transcription)
+            if conversation:
+                output = target_lang if detected_lang == primary_lang else primary_lang
+                if output != detected_lang:
+                    translations[f'translation_{output}'] = translate_text(transcription, output)
+            else:
+                translations = build_translations(transcription, detected_lang, primary_lang, target_lang)
     finally:
         # Always settle the future before returning or propagating an error.
-        diarization = diarization_future.result()
+        diarization = diarization_future.result() if diarization_future is not None else {}
 
     if not transcription or transcription.lower() in FILTER_NORMALIZED:
         transcription = ''
@@ -585,6 +598,8 @@ def upload(
     file: UploadFile = File(...),
     target_lang: str = Form('fr', max_length=35, pattern=r'^[A-Za-z]{2,3}(?:-[A-Za-z0-9]{2,8})*$'),
     primary_lang: str = Form('fr', max_length=35, pattern=r'^[A-Za-z]{2,3}(?:-[A-Za-z0-9]{2,8})*$'),
+    conversation: bool = Form(False),
+    diarize: bool = Form(True),
 ) -> Dict[str, Any]:
     if not file:
         raise HTTPException(status_code=400, detail='No file provided')
@@ -609,7 +624,9 @@ def upload(
     if not contents:
         raise HTTPException(status_code=400, detail='Uploaded file is empty')
 
-    if _is_small_audio(contents):
+    # A second of 32 kbps Opus is only ~4 kB. Browser conversation
+    # clips already pass voice activity detection before upload.
+    if not conversation and _is_small_audio(contents):
         return {
             'transcription': '',
             'detected_lang': '',
@@ -623,6 +640,8 @@ def upload(
             contents,
             primary_lang,
             target_lang,
+            conversation=conversation,
+            diarize=diarize,
         )
     except HTTPException:
         raise

@@ -66,7 +66,7 @@ def test_frontend_keeps_token_on_server(monkeypatch):
     assert b'fixture-server-token' not in page.data
     assert b'/api/upload' in page.data
     upstream = Mock(content=b'{"ok":true}', status_code=200, headers={'Content-Type': 'application/json'})
-    with patch.object(frontend.requests, 'post', return_value=upstream) as post:
+    with patch.object(frontend.requests.Session, 'post', return_value=upstream) as post:
         response = client.post('/api/upload', data=b'audio', headers={'X-Translate-RT': '1'})
     assert response.status_code == 200
     assert post.call_args.kwargs['headers']['Authorization'] == 'Bearer fixture-server-token'
@@ -75,7 +75,7 @@ def test_frontend_keeps_token_on_server(monkeypatch):
 
 def test_proxy_rejects_cross_origin_and_missing_header():
     client = frontend.app.test_client()
-    with patch.object(frontend.requests, 'post') as post:
+    with patch.object(frontend.requests.Session, 'post') as post:
         assert client.post('/api/upload').status_code == 403
         assert client.post('/api/upload', headers={
             'X-Translate-RT': '1', 'Origin': 'https://attacker.invalid'}).status_code == 403
@@ -84,7 +84,7 @@ def test_proxy_rejects_cross_origin_and_missing_header():
 
 def test_proxy_timeout_and_size_limit():
     client = frontend.app.test_client()
-    with patch.object(frontend.requests, 'post', side_effect=frontend.requests.Timeout):
+    with patch.object(frontend.requests.Session, 'post', side_effect=frontend.requests.Timeout):
         assert client.post('/api/upload', headers={'X-Translate-RT': '1'}).status_code == 504
     with patch.dict(frontend.app.config, MAX_CONTENT_LENGTH=4):
         assert client.post('/api/upload', data=b'12345', headers={'X-Translate-RT': '1'}).status_code == 413
@@ -171,7 +171,7 @@ def test_proxy_preserves_multipart_to_real_api(client):
         result = client.post('/upload', content=data, headers=headers)
         return Mock(content=result.content, status_code=result.status_code, headers=result.headers)
 
-    with patch.object(frontend.requests, 'post', side_effect=forward), patch.object(
+    with patch.object(frontend.requests.Session, 'post', side_effect=forward), patch.object(
         api, 'process_audio_chunk', return_value={'transcription': 'Hello', 'translation_es': 'Hola'}
     ) as process:
         from io import BytesIO
@@ -214,3 +214,13 @@ def test_concurrency_limit_and_release(monkeypatch):
         assert guards.active == 0
 
     asyncio.run(scenario())
+
+
+def test_proxy_reuses_connection_session_without_forwarding_cookies():
+    session = frontend.requests.Session()
+    session.cookies.set('example', 'private')
+    with patch.object(frontend._worker, 'session', session, create=True), patch.object(session, 'post') as post:
+        frontend._post_upstream('https://api.example.invalid/upload')
+        assert not session.cookies
+        frontend._post_upstream('https://api.example.invalid/upload')
+        assert post.call_count == 2

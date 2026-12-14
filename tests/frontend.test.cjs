@@ -3,19 +3,11 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 
-// Exercise the actual renderer with only its DOM boundary replaced.
 const source = fs.readFileSync(path.join(__dirname, '../static/js/code.js'), 'utf8');
-const body = source.split('    onResult(result) {')[1].split('\n    _pushToDom(')[0].replace(/\n    },\s*$/, '');
+const body = source.slice(source.indexOf('  function translationFor('), source.indexOf('  function child('));
+const translationFor = new Function(body + '\nreturn translationFor;')();
 function render(result, target = 'es', primary = 'fr') {
-  let rendered;
-  const transcription = {
-    _resolveVoiceNumber: () => 1,
-    _pushToDom: value => { rendered = value; },
-    resetFlushTimer() {},
-  };
-  new Function('result', 'DOM', 'safeText', 'State', 'Transcription', body)(
-    result, { langSelect: { value: target }, primaryLangSelect: { value: primary } }, String, {}, transcription);
-  return rendered;
+  return translationFor(result, primary, target);
 }
 
 test('third language is translated to primary even when destination is available', () => {
@@ -62,4 +54,9 @@ test('missing primary translation for third language preserves original', () => 
   const result = render({ transcription: 'Hello', detected_lang: 'en', translation_es: 'Hola' });
   assert.equal(result.translated, 'Hello');
   assert.equal(result.ttsText, null);
+});
+
+test('noise and empty transcripts produce no messages', () => {
+  assert.equal(render({ transcription: 'noise', diarization: { noise: true } }), null);
+  assert.equal(render({ transcription: '  ' }), null);
 });
