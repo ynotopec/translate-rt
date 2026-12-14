@@ -25,8 +25,7 @@ TTS use the same translation; if it is missing, the original text is displayed.
 
 Choose the two languages and start the microphone. The arrows swap the pair.
 The browser remembers both languages and the automatic speech preference.
-Automatic speech and speaker recognition start off for new users. Individual
-messages can be copied or played on demand. Spoken playback pauses capture,
+Speaker recognition is enabled by default when configured. The browser ignores\nsegments flagged as noise by this service. Automatic speech starts off for new\nusers. Individual messages can be copied or played on demand. Spoken playback pauses capture,
 but waiting for synthesis does not. Stop closes the microphone immediately
 and lets pending text finish before another session starts.
 
@@ -44,7 +43,7 @@ At eight outstanding segments (including results waiting for earlier ones),
 capture stops with a warning and the queue drains in order.
 
 **Rollout:** update the API first. The browser sends multipart fields
-`conversation=true` and `diarize=false` unless speaker recognition is enabled.
+`conversation=true` and `diarize=true` by default. Unchecking the speaker\noption before recording sends `diarize=false`.
 Conversation mode accepts nonempty short clips below the legacy 16,000-byte
 threshold and requests only the displayed translation. Two-letter ASR
 language codes take priority over text detection in this mode. Existing clients
