@@ -233,18 +233,19 @@ No Kubernetes manifest or claim of production homologation is supplied.
 
 ```bash
 python -m pip install --require-hashes -r requirements.lock -r api-translate-rt/requirements.lock
-python -m pip install pytest httpx
+python -m pip install pytest==9.1.1 httpx==0.28.1
 python -m pytest -q api-translate-rt/tests
 node --test tests/frontend.test.cjs
 ```
 
-For an optional local browser check, install Playwright in the test environment
-and run the following from the repository root with frontend auth disabled.
+CI runs the Chromium conversation test on pull requests and pushes to main.
+To run it locally, install FFmpeg with libopus and run the following from
+the repository root with frontend auth disabled.
 The test uses synthetic audio, real MediaRecorder, FFmpeg (libopus), Web Audio playback and mocked network responses.
 It blocks external assets. Set `CHROMIUM_PATH` to use an existing executable.
 
 ```bash
-python -m pip install playwright
+python -m pip install playwright==1.56.0
 python -m playwright install chromium
 python tests/check_conversation.py
 ```
@@ -299,6 +300,10 @@ the backend token out of the browser. Use the supplied Nginx/API limits to bound
 
 `run.sh` now launches Gunicorn and binds `127.0.0.1` by default. Explicit IP/port
 arguments still work; use `0.0.0.0` only on an isolated container/private interface.
+The Gunicorn worker timeout defaults to 180 seconds in `run.sh` (override
+with `GUNICORN_TIMEOUT`) and 120 seconds in the Dockerfile command.
+`PROXY_READ_TIMEOUT` controls Flask's upstream read timeout separately.
+
 See `deploy/translate-rt.service` for a systemd example. Provision the service
 user and virtual environment first; do not depend on auto-installation at boot.
 
