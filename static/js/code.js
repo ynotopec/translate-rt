@@ -135,7 +135,8 @@
   for (const id of ['face', 'original', 'size']) $(id).onchange = appearance;
 
   const Limits = {
-    minChunkDuration: 1000, maxChunkDuration: 6500, continuationMs: 1500, minSilenceMs: 700,
+    minChunkDuration: 1000, maxSpeechDuration: 6500, maxChunkDuration: 13000,
+    continuationMs: 1500, minSilenceMs: 700,
     minVoiceMs: 250, minSpeechRms: .012, minSpeechFrames: 5,
   };
   const VADParams = {
@@ -345,13 +346,18 @@
       }
 
       if (tail) checkTail();
-      const chunkLongEnough = t - State.recordingStart > Limits.minChunkDuration;
+      const elapsed = t - State.recordingStart;
+      const chunkLongEnough = elapsed > Limits.minChunkDuration;
+      // Leading silence must not consume the speaker's time budget. Rotate
+      // idle clips only if there is no candidate onset awaiting confirmation.
+      const speechLimit = State.hadSpeechSinceResume && t - State.firstVoice >= Limits.maxSpeechDuration;
+      const idle = !State.hadSpeechSinceResume && !State.isSpeech && elapsed >= Limits.maxSpeechDuration;
       const silence = !State.isSpeech && State.hadSpeechSinceResume && State.silenceStart &&
         t - State.silenceStart >= Limits.minSilenceMs;
-      if ((chunkLongEnough && silence) || t - State.recordingStart >= Limits.maxChunkDuration) {
+      if ((chunkLongEnough && silence) || speechLimit || idle || elapsed >= Limits.maxChunkDuration) {
         Recorder.finishChunk(!silence);
       } else if (current?.ready && !tail && !State.isSpeech && !State.hadSpeechSinceResume &&
-                 t - State.recordingStart >= Limits.minVoiceMs) {
+                 elapsed >= Limits.minVoiceMs) {
         // Check a fresh VAD sample before playing. A forced cut also starts
         // a new clip, so give the detector time to recognise continuous speech.
         current.ready();
