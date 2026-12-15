@@ -4,6 +4,7 @@ services:
     image: translate-rt:local
     ports: ["127.0.0.1:5000:5000"]
     environment:
+      GUNICORN_TIMEOUT: "${GUNICORN_TIMEOUT:-180}"
       TRANSLATE_RT_API_BASE: ${TRANSLATE_RT_API_BASE:-http://api:8080}
       FRONTEND_PUBLIC_ORIGIN: ${FRONTEND_PUBLIC_ORIGIN:-}
       FRONTEND_AUTH_MODE: ${FRONTEND_AUTH_MODE:-none}

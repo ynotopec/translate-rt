@@ -300,8 +300,9 @@ the backend token out of the browser. Use the supplied Nginx/API limits to bound
 
 `run.sh` now launches Gunicorn and binds `127.0.0.1` by default. Explicit IP/port
 arguments still work; use `0.0.0.0` only on an isolated container/private interface.
-The Gunicorn worker timeout defaults to 180 seconds in `run.sh` (override
-with `GUNICORN_TIMEOUT`) and 120 seconds in the Dockerfile command.
+The Gunicorn worker timeout defaults to 180 seconds in `run.sh`, Docker
+and Compose. Set `GUNICORN_TIMEOUT` to override it. Use `GUNICORN_TIMEOUT=120`
+to retain the previous container timeout.
 `PROXY_READ_TIMEOUT` controls Flask's upstream read timeout separately.
 
 See `deploy/translate-rt.service` for a systemd example. Provision the service

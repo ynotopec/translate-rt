@@ -14,4 +14,4 @@ COPY api-translate-rt/app.py api-translate-rt/guards.py ./api-translate-rt/
 RUN chown -R 10001:0 /app && chmod -R g=u /app
 USER 10001
 EXPOSE 5000 8080
-CMD ["gunicorn", "--bind", "0.0.0.0:5000", "--workers", "2", "--threads", "4", "--timeout", "120", "--access-logfile", "-", "--access-logformat", "%(m)s %(U)s %(s)s %(L)s", "app:app"]
+CMD ["/bin/sh","-c","exec gunicorn --bind 0.0.0.0:5000 --workers 2 --threads 4 --timeout \"${GUNICORN_TIMEOUT:-180}\" --access-logfile - --access-logformat '%(m)s %(U)s %(s)s %(L)s' app:app"]
