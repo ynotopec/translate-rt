@@ -21,7 +21,7 @@ jobs:
       - run: pip-audit -r requirements.lock -r api-translate-rt/requirements.lock
   conversation:
     if: github.event_name == 'pull_request' || github.ref == 'refs/heads/main'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
