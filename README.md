@@ -27,8 +27,14 @@ Choose the two languages and start the microphone. The arrows swap the pair.
 The browser remembers both languages and the automatic speech preference.
 Speaker recognition is enabled by default when configured. The browser ignores
 segments flagged as noise by this service. Automatic speech starts off for new
-users. Individual messages can be copied or played on demand. When the microphone
-reports echo cancellation enabled (true or "all"), playback keeps capture
+users. Individual messages can be copied or played on demand. The browser requests
+echo cancellation with automatic gain control disabled. If the track advertises
+the "all" mode, the app requests it on the same track. Otherwise, or if the
+request fails, the original boolean request remains in effect. Check the
+browser console for `[translate-rt] microphone` to see the settings reported
+by the device. An undefined value means the browser did not report it.
+
+When the microphone reports echo cancellation enabled (true or "all"), playback keeps capture
 active by default. Detected speech lowers playback volume to 25% until
 speech stops. Echo cancellation varies by browser, device and volume.
 During overlapping speech, a normalized match to the spoken text or an

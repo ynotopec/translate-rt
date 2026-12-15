@@ -160,11 +160,23 @@
           warn('Utilisez un navigateur compatible et une connexion HTTPS pour accéder au micro.');
           return;
         }
-        State.stream = await navigator.mediaDevices.getUserMedia({ audio: {
-          noiseSuppression: true, echoCancellation: true, autoGainControl: true,
+        const audio = {
+          noiseSuppression: true, echoCancellation: true, autoGainControl: false,
           channelCount: 1, sampleRate: { ideal: 16000 },
-        } });
-        const echo = State.stream.getAudioTracks()[0].getSettings?.().echoCancellation;
+        };
+        State.stream = await navigator.mediaDevices.getUserMedia({ audio });
+        const track = State.stream.getAudioTracks()[0];
+        // Upgrade the open track without requesting the microphone twice.
+        const modes = track.getCapabilities?.().echoCancellation;
+        if (modes?.includes('all') && track.applyConstraints) {
+          try {
+            await track.applyConstraints({ ...audio, echoCancellation: { exact: 'all' } });
+          } catch {
+            // A rejected constraint leaves the original track settings intact.
+          }
+        }
+        const { echoCancellation: echo, autoGainControl } = track.getSettings?.() || {};
+        console.info('[translate-rt] microphone', { echoCancellation: echo, autoGainControl });
         State.duplex = !pauseDuringSpeech.checked && (echo === true || echo === 'all');
         const context = State.audioContext = new AudioContext();
         await context.resume();
@@ -179,7 +191,7 @@
         const chunks = [];
         recorder.ondataavailable = e => { if (e.data.size) chunks.push(e.data); };
         recorder.onerror = () => { warn('Enregistrement interrompu. Relancez le micro.'); Recorder.stop(); };
-        State.stream.getAudioTracks()[0].onended = () => {
+        track.onended = () => {
           warn('Micro déconnecté. Vérifiez le périphérique.');
           Recorder.stop();
         };

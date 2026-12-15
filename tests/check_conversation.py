@@ -15,7 +15,9 @@ window.plays = 0;
 window.fetch = (url, init) => new Promise(resolve => {
   requests.push({url, init, reply: (data, status = 200) => resolve(Response.json(data, {status}))});
 });
-navigator.mediaDevices.getUserMedia = async () => {
+navigator.mediaDevices.getUserMedia = async ({audio}) => {
+  window.micOptions = audio;
+  window.upgrades = [];
   const ctx = new AudioContext();
   const stream = ctx.createMediaStreamDestination();
   const tone = ctx.createOscillator();
@@ -24,7 +26,14 @@ navigator.mediaDevices.getUserMedia = async () => {
   window.mute = () => tone.stop();
   await ctx.resume();
   const track = stream.stream.getAudioTracks()[0];
-  track.getSettings = () => ({echoCancellation: window.echoEnabled});
+  let echoCancellation = window.echoEnabled;
+  track.getCapabilities = () => ({echoCancellation: window.echoModes || [true, false]});
+  track.applyConstraints = async options => {
+    upgrades.push(options);
+    if (window.rejectAll) throw new DOMException('Unavailable', 'OverconstrainedError');
+    echoCancellation = options.echoCancellation.exact;
+  };
+  track.getSettings = () => ({echoCancellation, autoGainControl: audio.autoGainControl});
   return stream.stream;
 };
 window.Audio = class {
@@ -74,6 +83,9 @@ def run(browser):
     page.check('#toggleTTS')
     page.click('#recordButton')
     expect(page.locator('#status')).to_have_text('À l’écoute')
+    assert page.evaluate('micOptions.autoGainControl') is False
+    assert page.evaluate('micOptions.echoCancellation') is True
+    assert page.evaluate('upgrades') == []
     # Accelerate max-duration cuts using a synthetic clock offset.
     for i in range(3):
         page.wait_for_timeout(800)
@@ -279,7 +291,7 @@ def run(browser):
 
     # Full duplex: live microphone, ducking, delayed ASR echo and manual retry.
     page.reload()
-    page.evaluate('window.echoEnabled = true')
+    page.evaluate("window.echoEnabled = true; window.echoModes = [true, false, 'all']")
     page.check('#toggleTTS')
     page.click('#recordButton')
     expect(page.locator('#status')).to_have_text('À l’écoute')
@@ -291,6 +303,9 @@ def run(browser):
     wait_for_request('requests.length === 3')
     page.evaluate('requests[2].reply({})')
     expect(page.locator('#status')).to_have_text('Lecture · micro actif')
+    assert page.evaluate('upgrades') == [
+        {**page.evaluate('micOptions'), 'echoCancellation': {'exact': 'all'}, 'autoGainControl': False}
+    ]
     wait_for_request('audioPlaying.volume === 0.25')
     cut()
     wait_for_request('requests.length === 4')
@@ -332,6 +347,13 @@ def run(browser):
     wait_for_request('requests.length === 3')
     page.evaluate('requests[2].reply({})')
     expect(page.locator('#status')).to_have_text('Lecture · micro en pause')
+    page.click('#recordButton')
+    # Advertising "all" does not guarantee that the current device accepts it.
+    page.reload()
+    page.evaluate("window.echoEnabled = true; window.echoModes = ['all', true]; window.rejectAll = true")
+    page.click('#recordButton')
+    expect(page.locator('#status')).to_have_text('À l’écoute')
+    assert page.evaluate('upgrades.length') == 1
     page.click('#recordButton')
     assert not errors, errors
     page.close()
