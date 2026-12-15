@@ -26,7 +26,7 @@ navigator.mediaDevices.getUserMedia = async () => {
   return stream.stream;
 };
 window.Audio = class {
-  play() { plays++; return Promise.resolve(); }
+  play() { window.audioPlaying = this; plays++; return Promise.resolve(); }
   pause() {}
 };
 """
@@ -221,6 +221,59 @@ def run(browser):
     page.click('#recordButton')
     expect(page.locator('#status')).to_have_text('Micro arrêté')
     assert page.evaluate('requests.length') == 22
+    # TTS for the complete prefix becomes ready during the next spoken clip.
+    page.evaluate("requests[21].reply({translation:'Esperamos el tren'})")
+    expect(page.locator('.text').last).to_have_text('Esperamos el tren')
+    page.check('#toggleTTS')
+    page.click('#recordButton')
+    expect(page.locator('#status')).to_have_text('À l’écoute')
+    cut()
+    wait_for_request('requests.length === 23')
+    reply(22, 'Bonjour. Je voudrais savoir si vous')
+    wait_for_request('requests.length === 24')
+    page.evaluate("requests[23].reply({translation:'Hola.'})")
+    wait_for_request('requests.length === 25')
+    page.wait_for_timeout(600)
+    page.evaluate('requests[24].reply({})')
+    page.wait_for_timeout(300)
+    assert page.evaluate('plays') == 0, 'TTS interrupted ongoing speech'
+    page.evaluate('mute()')
+    wait_for_request('requests.length === 26')
+    assert page.evaluate('requests[25].url') == '/api/upload'
+    reply(25, 'êtes disponible demain ?')
+    wait_for_request('requests.length === 27')
+    assert page.evaluate('JSON.parse(requests[26].init.body).text') == joined
+    wait_for_request('plays === 1')
+    expect(page.locator('#status')).to_have_text('Lecture · micro en pause')
+    page.evaluate('audioPlaying.onended()')
+    expect(page.locator('#status')).to_have_text('À l’écoute')
+    page.click('#recordButton')
+
+    # Manual playback may pause capture longer than the continuation window.
+    page.reload()
+    page.uncheck('#toggleTTS')
+    page.click('#recordButton')
+    expect(page.locator('#status')).to_have_text('À l’écoute')
+    cut()
+    wait_for_request('requests.length === 1')
+    reply(0, 'Je voudrais savoir si vous')
+    expect(page.locator('.meta')).to_contain_text('Suite attendue')
+    page.locator('.replay').click()
+    wait_for_request('requests.length === 2')
+    assert page.evaluate('requests[1].url') == '/api/tts-proxy'
+    page.evaluate('requests[1].reply({})')
+    wait_for_request('plays === 1')
+    page.wait_for_timeout(1750)
+    assert page.evaluate('requests.length') == 2
+    page.evaluate('audioPlaying.onended()')
+    page.wait_for_timeout(800)
+    page.click('#recordButton')
+    wait_for_request('requests.length === 3')
+    assert page.evaluate('requests[2].url') == '/api/upload'
+    reply(2, 'êtes disponible demain ?')
+    wait_for_request('requests.length === 4')
+    assert page.evaluate('JSON.parse(requests[3].init.body).text') == joined
+    expect(page.locator('.text')).to_have_text(joined)
     assert not errors, errors
     page.close()
 

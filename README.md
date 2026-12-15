@@ -27,8 +27,11 @@ Choose the two languages and start the microphone. The arrows swap the pair.
 The browser remembers both languages and the automatic speech preference.
 Speaker recognition is enabled by default when configured. The browser ignores
 segments flagged as noise by this service. Automatic speech starts off for new
-users. Individual messages can be copied or played on demand. Spoken playback
-pauses capture, but waiting for synthesis does not. Stop closes the microphone immediately. Only pending audio uploads delay a new session.
+users. Individual messages can be copied or played on demand. Automatic playback waits
+for a quiet clip with no pending sentence fragment. Continuous speech can
+delay playback and fill the bounded speech queue. Manual replay remains
+immediate. Playback pauses capture and the 1.5 s continuation window.
+Waiting for synthesis does not pause either. Stop closes the microphone immediately. Only pending audio uploads delay a new session.
 
 Options include larger text, hidden originals, a face-to-face view that rotates
 messages going to the second language, export and clear. The view retains

@@ -25,6 +25,10 @@
     levelEMA: 0, noiseFloor: .002, vadTimer: null,
   };
 
+  // VAD and sentence continuity share a clock that stops during playback.
+  // Network timeouts and the translation circuit breaker still use wall time.
+  const captureNow = () => (State.pausedAt ?? now()) - State.pauseDuration;
+
   function warn(message) {
     $('error').querySelector('span').textContent = message;
     $('error').hidden = false;
@@ -184,6 +188,8 @@
           }
           status();
         };
+        State.pausedAt = null;
+        State.pauseDuration = 0;
         State.levelEMA = 0;
         State.noiseFloor = VADParams.initNoiseFloor;
         Recorder.beginChunk();
@@ -203,7 +209,7 @@
       State.send = false;
       VAD.resetSpeechTracking();
       State.mediaRecorder.start();
-      State.recordingStart = now();
+      State.recordingStart = captureNow();
       if (playing) Recorder.pause();
       else VAD.start();
     },
@@ -235,10 +241,8 @@
     },
     resume() {
       if (!State.recording || State.mediaRecorder?.state !== 'paused') return;
-      const elapsed = now() - State.pausedAt;
-      for (const key of ['recordingStart', 'silenceStart', 'speechStartTime']) {
-        if (State[key]) State[key] += elapsed;
-      }
+      State.pauseDuration += now() - State.pausedAt;
+      State.pausedAt = null;
       State.mediaRecorder.resume();
       VAD.start();
     },
@@ -292,7 +296,7 @@
 
       const speechStartThreshold = State.noiseFloor * VADParams.speechStartMargin;
       const speechStopThreshold = State.noiseFloor * VADParams.speechStopMargin;
-      const t = now();
+      const t = captureNow();
 
       if (State.levelEMA >= speechStartThreshold) {
         if (!State.isSpeech) {
@@ -324,11 +328,17 @@
         State.silenceStart = t;
       }
 
+      if (tail) checkTail();
       const chunkLongEnough = t - State.recordingStart > Limits.minChunkDuration;
       const silence = !State.isSpeech && State.hadSpeechSinceResume && State.silenceStart &&
         t - State.silenceStart >= Limits.minSilenceMs;
       if ((chunkLongEnough && silence) || t - State.recordingStart >= Limits.maxChunkDuration) {
         Recorder.finishChunk(!silence);
+      } else if (current?.ready && !tail && !State.isSpeech && !State.hadSpeechSinceResume &&
+                 t - State.recordingStart >= Limits.minVoiceMs) {
+        // Check a fresh VAD sample before playing. A forced cut also starts
+        // a new clip, so give the detector time to recognise continuous speech.
+        current.ready();
       }
     },
   };
@@ -445,12 +455,17 @@
       task.audio.onended = () => finishSpeech(task);
       task.audio.onerror = failed;
       task.timeout = setTimeout(failed, 120000);
-      playing = true;
-      Recorder.pause();
-      task.row.classList.add('playing');
-      task.row.querySelector('.replay').textContent = 'Arrêter';
-      status();
-      await task.audio.play();
+      const play = async () => {
+        task.ready = null;
+        playing = true;
+        Recorder.pause();
+        task.row.classList.add('playing');
+        task.row.querySelector('.replay').textContent = 'Arrêter';
+        status();
+        try { await task.audio.play(); } catch { failed(); }
+      };
+      if (task.automatic && State.recording) task.ready = play;
+      else await play();
     } catch { failed(); }
   }
   tts.checked = read('ttsEnabled') === 'true';
@@ -539,7 +554,6 @@
   let tail = null;
   function flushTail() {
     if (!tail) return;
-    clearTimeout(tail.timer);
     scheduleTranslation(tail.job);
     tail = null;
   }
@@ -552,15 +566,10 @@
       if (next.firstVoice > tail.deadline) flushTail();
       return;
     }
-    const remaining = tail.deadline - now();
-    if (remaining > 0) {
-      tail.timer = setTimeout(checkTail, remaining);
-    } else if (VAD._shouldSendChunk() && State.firstVoice <= tail.deadline) {
-      // The next clip is still recording or waiting for onstop.
-      return;
-    } else if (State.isSpeech && State.speechStartTime <= tail.deadline && State.recording) {
-      tail.timer = setTimeout(checkTail, VADParams.intervalMs);
-    } else flushTail();
+    if (captureNow() < tail.deadline) return;
+    if (VAD._shouldSendChunk() && State.firstVoice <= tail.deadline) return;
+    if (State.isSpeech && State.speechStartTime <= tail.deadline && State.recording) return;
+    flushTail();
   }
 
   function splitTail(text, source, forced) {
@@ -705,7 +714,7 @@
           detail.dir = 'auto';
           if (autoplay && State.recording && tts.checked) {
             if (speech.length >= 5) warn('Retard de lecture. Utilisez Écouter pour ce message.');
-            else { speech.push({ text: value, row }); nextSpeech(); }
+            else { speech.push({ text: value, row, automatic: true }); nextSpeech(); }
           }
         }
         if (pinned) $('latest').onclick();
