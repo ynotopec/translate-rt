@@ -1,5 +1,7 @@
 """Optional Chromium smoke test. Never sends microphone data or contacts providers."""
+import base64
 import os
+import subprocess
 import sys
 from pathlib import Path
 
@@ -13,9 +15,12 @@ HARNESS = """
 window.requests = [];
 window.plays = 0;
 window.fetch = (url, init) => new Promise(resolve => {
-  requests.push({url, init, reply: (data, status = 200) => resolve(Response.json(data, {status}))});
+  requests.push({url, init, replyAudio: data => resolve(new Response(
+    Uint8Array.from(atob(data), c => c.charCodeAt(0)), {headers: {'Content-Type': 'audio/ogg'}}
+  )), reply: (data, status = 200) => resolve(Response.json(data, {status}))});
 });
-navigator.mediaDevices.getUserMedia = async () => {
+navigator.mediaDevices.getUserMedia = async ({audio}) => {
+  window.micOptions = audio;
   const ctx = new AudioContext();
   const stream = ctx.createMediaStreamDestination();
   const tone = ctx.createOscillator();
@@ -25,8 +30,24 @@ navigator.mediaDevices.getUserMedia = async () => {
   await ctx.resume();
   return stream.stream;
 };
+const input = AudioContext.prototype.createMediaStreamSource;
+AudioContext.prototype.createMediaStreamSource = function(stream) {
+  window.inputContext = this;
+  return input.call(this, stream);
+};
+const connect = AudioNode.prototype.connect;
+AudioNode.prototype.connect = function(node, ...args) {
+  if (this instanceof AudioBufferSourceNode) window.outputGain = node;
+  return connect.call(this, node, ...args);
+};
+const start = AudioBufferSourceNode.prototype.start;
+AudioBufferSourceNode.prototype.start = function(...args) {
+  window.playback = this;
+  plays++;
+  return start.apply(this, args);
+};
 window.Audio = class {
-  play() { plays++; return Promise.resolve(); }
+  play() { window.audioPlaying = this; plays++; return Promise.resolve(); }
   pause() {}
 };
 """
@@ -72,6 +93,10 @@ def run(browser):
     page.check('#toggleTTS')
     page.click('#recordButton')
     expect(page.locator('#status')).to_have_text('À l’écoute')
+    assert page.evaluate('micOptions') == {
+        'autoGainControl': True, 'echoCancellation': True,
+        'noiseSuppression': True, 'channelCount': 1,
+    }
     # Accelerate max-duration cuts using a synthetic clock offset.
     for i in range(3):
         page.wait_for_timeout(800)
@@ -221,6 +246,126 @@ def run(browser):
     page.click('#recordButton')
     expect(page.locator('#status')).to_have_text('Micro arrêté')
     assert page.evaluate('requests.length') == 22
+    # TTS for the complete prefix becomes ready during the next spoken clip.
+    page.evaluate("requests[21].reply({translation:'Esperamos el tren'})")
+    expect(page.locator('.text').last).to_have_text('Esperamos el tren')
+    page.click('#settings')
+    page.check('#pauseDuringSpeech')
+    page.click('#preferences .close')
+    page.check('#toggleTTS')
+    page.click('#recordButton')
+    expect(page.locator('#status')).to_have_text('À l’écoute')
+    cut()
+    wait_for_request('requests.length === 23')
+    reply(22, 'Bonjour. Je voudrais savoir si vous')
+    wait_for_request('requests.length === 24')
+    page.evaluate("requests[23].reply({translation:'Hola.'})")
+    wait_for_request('requests.length === 25')
+    page.wait_for_timeout(600)
+    page.evaluate('requests[24].reply({})')
+    page.wait_for_timeout(300)
+    assert page.evaluate('plays') == 0, 'TTS interrupted ongoing speech'
+    page.evaluate('mute()')
+    wait_for_request('requests.length === 26')
+    assert page.evaluate('requests[25].url') == '/api/upload'
+    reply(25, 'êtes disponible demain ?')
+    wait_for_request('requests.length === 27')
+    assert page.evaluate('JSON.parse(requests[26].init.body).text') == joined
+    wait_for_request('plays === 1')
+    expect(page.locator('#status')).to_have_text('Lecture · micro en pause')
+    page.evaluate('audioPlaying.onended()')
+    expect(page.locator('#status')).to_have_text('À l’écoute')
+    page.click('#recordButton')
+
+    # Manual playback may pause capture longer than the continuation window.
+    page.reload()
+    page.uncheck('#toggleTTS')
+    page.click('#recordButton')
+    expect(page.locator('#status')).to_have_text('À l’écoute')
+    cut()
+    wait_for_request('requests.length === 1')
+    reply(0, 'Je voudrais savoir si vous')
+    expect(page.locator('.meta')).to_contain_text('Suite attendue')
+    page.locator('.replay').click()
+    wait_for_request('requests.length === 2')
+    assert page.evaluate('requests[1].url') == '/api/tts-proxy'
+    page.evaluate('requests[1].reply({})')
+    wait_for_request('plays === 1')
+    page.wait_for_timeout(1750)
+    assert page.evaluate('requests.length') == 2
+    page.evaluate('audioPlaying.onended()')
+    page.wait_for_timeout(800)
+    page.click('#recordButton')
+    wait_for_request('requests.length === 3')
+    assert page.evaluate('requests[2].url') == '/api/upload'
+    reply(2, 'êtes disponible demain ?')
+    wait_for_request('requests.length === 4')
+    assert page.evaluate('JSON.parse(requests[3].init.body).text') == joined
+    expect(page.locator('.text')).to_have_text(joined)
+
+    # Full duplex: live microphone, ducking, delayed ASR echo and manual retry.
+    page.reload()
+    page.click('#settings')
+    page.uncheck('#pauseDuringSpeech')
+    page.click('#preferences .close')
+    page.check('#toggleTTS')
+    page.click('#recordButton')
+    expect(page.locator('#status')).to_have_text('À l’écoute')
+    cut()
+    wait_for_request('requests.length === 1')
+    reply(0, 'Bonjour à tous.')
+    wait_for_request('requests.length === 2')
+    page.evaluate("requests[1].reply({translation:'¡Hola a todos!'})")
+    wait_for_request('requests.length === 3')
+    opus = subprocess.check_output([
+        'ffmpeg', '-loglevel', 'error', '-f', 'lavfi', '-i', 'sine=frequency=560:sample_rate=48000',
+        '-t', '12', '-c:a', 'libopus', '-f', 'ogg', 'pipe:1',
+    ])
+    page.evaluate('data => requests[2].replyAudio(data)', base64.b64encode(opus).decode())
+    expect(page.locator('#status')).to_have_text('Lecture · micro actif')
+    assert page.evaluate('playback.context === inputContext')
+    assert page.evaluate('outputGain instanceof GainNode')
+    wait_for_request('Math.abs(outputGain.gain.value - 0.25) < 0.01')
+    cut()
+    wait_for_request('requests.length === 4')
+    assert page.evaluate('requests[3].url') == '/api/upload'
+    page.wait_for_timeout(700)
+    page.evaluate('mute()')
+    wait_for_request('outputGain.gain.value > 0.99')
+    wait_for_request('requests.length === 5')
+    page.evaluate('playback.stop()')
+    page.evaluate("requests[3].reply({transcription:'HOLA a todos.', detected_lang:'es'})")
+    expect(page.locator('.meta').last).to_contain_text('Écho possible')
+    assert page.evaluate('requests.length') == 5
+    reply(4, 'Une autre phrase.')
+    wait_for_request('requests.length === 6')
+    assert page.evaluate('JSON.parse(requests[5].init.body).text') == 'Une autre phrase.'
+    page.click('#recordButton')
+    page.evaluate("requests[5].reply({translation:'Otra frase.'})")
+    expect(page.locator('.text').last).to_have_text('Otra frase.')
+    page.locator('.retry:visible').click()
+    wait_for_request('requests.length === 7')
+    assert page.evaluate('JSON.parse(requests[6].init.body).text') == 'HOLA a todos.'
+    page.evaluate("requests[6].reply({translation:'Bonjour à tous.'})")
+    expect(page.locator('.text').nth(1)).to_have_text('Bonjour à tous.')
+    assert page.evaluate('requests.length') == 7
+
+    # Opt out even on an AEC-capable device. Reload must retain the choice.
+    page.click('#settings')
+    page.check('#pauseDuringSpeech')
+    page.reload()
+    expect(page.locator('#pauseDuringSpeech')).to_be_checked()
+    page.click('#recordButton')
+    expect(page.locator('#status')).to_have_text('À l’écoute')
+    cut()
+    wait_for_request('requests.length === 1')
+    reply(0, 'Bonjour.')
+    wait_for_request('requests.length === 2')
+    page.locator('.replay').click()
+    wait_for_request('requests.length === 3')
+    page.evaluate('requests[2].reply({})')
+    expect(page.locator('#status')).to_have_text('Lecture · micro en pause')
+    page.click('#recordButton')
     assert not errors, errors
     page.close()
 

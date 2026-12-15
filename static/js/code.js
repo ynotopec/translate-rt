@@ -11,6 +11,9 @@
   const names = new Map(languages.map(option => [option.value, option.textContent]));
   const read = key => { try { return localStorage.getItem(key); } catch { return null; } };
   const save = (key, value) => { try { localStorage.setItem(key, value); } catch {} };
+  const pauseDuringSpeech = $('pauseDuringSpeech');
+  pauseDuringSpeech.checked = read('pauseDuringSpeech') === 'true';
+  pauseDuringSpeech.onchange = () => save('pauseDuringSpeech', pauseDuringSpeech.checked);
   const savedLanguage = (key, fallback) => names.has(read(key)) ? read(key) : fallback;
   let primary = savedLanguage('primaryLang', 'fr');
   let target = savedLanguage('targetLang', 'en');
@@ -25,6 +28,10 @@
     levelEMA: 0, noiseFloor: .002, vadTimer: null,
   };
 
+  // VAD and sentence continuity share a clock that stops during playback.
+  // Network timeouts and the translation circuit breaker still use wall time.
+  const captureNow = () => (State.pausedAt ?? now()) - State.pauseDuration;
+
   function warn(message) {
     $('error').querySelector('span').textContent = message;
     $('error').hidden = false;
@@ -36,11 +43,13 @@
     mic.disabled = starting || (!recording && pending);
     mic.classList.toggle('live', recording);
     mic.querySelector('span').textContent = recording ? 'Arrêter' : 'Démarrer';
+    pauseDuringSpeech.disabled = recording || starting;
     $('clear').disabled = $('diarize').disabled = recording || starting || pending;
     $('saveLogButton').disabled = !history.length || pending;
     for (const id of ['primary', 'target', 'swap']) $(id).disabled = recording || starting;
-    $('status').classList.toggle('live', recording && !playing);
+    $('status').classList.toggle('live', recording && (!playing || State.duplex));
     $('status').textContent = starting ? 'Autorisez le micro…'
+      : playing && recording && State.duplex ? 'Lecture · micro actif'
       : playing ? (recording ? 'Lecture · micro en pause' : 'Lecture en cours')
       : recording ? (pending ? 'Écoute · transcription…' : 'À l’écoute')
       : pending ? 'Transcription en cours…' : 'Micro arrêté';
@@ -151,16 +160,25 @@
           warn('Utilisez un navigateur compatible et une connexion HTTPS pour accéder au micro.');
           return;
         }
-        State.stream = await navigator.mediaDevices.getUserMedia({ audio: {
+        const audio = {
           noiseSuppression: true, echoCancellation: true, autoGainControl: true,
-          channelCount: 1, sampleRate: { ideal: 16000 },
-        } });
+          channelCount: 1,
+        };
+        State.stream = await navigator.mediaDevices.getUserMedia({ audio });
+        const track = State.stream.getAudioTracks()[0];
+        const { echoCancellation: echo, autoGainControl } = track.getSettings?.() || {};
+        console.info('[translate-rt] microphone', { echoCancellation: echo, autoGainControl });
+        State.duplex = !pauseDuringSpeech.checked;
         const context = State.audioContext = new AudioContext();
         await context.resume();
         State.analyser = context.createAnalyser();
         State.analyser.fftSize = 2048;
         State.dataArray = new Float32Array(State.analyser.fftSize);
         context.createMediaStreamSource(State.stream).connect(State.analyser);
+        // Keep the analysis branch active without sending the mic to the speakers.
+        const silent = context.createGain();
+        silent.gain.value = 0;
+        State.analyser.connect(silent).connect(context.destination);
         const mimeType = ['audio/webm;codecs=opus', 'audio/ogg;codecs=opus']
           .find(type => MediaRecorder.isTypeSupported(type));
         const recorder = State.mediaRecorder = new MediaRecorder(State.stream,
@@ -168,7 +186,7 @@
         const chunks = [];
         recorder.ondataavailable = e => { if (e.data.size) chunks.push(e.data); };
         recorder.onerror = () => { warn('Enregistrement interrompu. Relancez le micro.'); Recorder.stop(); };
-        State.stream.getAudioTracks()[0].onended = () => {
+        track.onended = () => {
           warn('Micro déconnecté. Vérifiez le périphérique.');
           Recorder.stop();
         };
@@ -184,6 +202,8 @@
           }
           status();
         };
+        State.pausedAt = null;
+        State.pauseDuration = 0;
         State.levelEMA = 0;
         State.noiseFloor = VADParams.initNoiseFloor;
         Recorder.beginChunk();
@@ -203,8 +223,8 @@
       State.send = false;
       VAD.resetSpeechTracking();
       State.mediaRecorder.start();
-      State.recordingStart = now();
-      if (playing) Recorder.pause();
+      State.recordingStart = captureNow();
+      if (playing && !State.duplex) Recorder.pause();
       else VAD.start();
     },
     finishChunk(forced = false) {
@@ -235,10 +255,8 @@
     },
     resume() {
       if (!State.recording || State.mediaRecorder?.state !== 'paused') return;
-      const elapsed = now() - State.pausedAt;
-      for (const key of ['recordingStart', 'silenceStart', 'speechStartTime']) {
-        if (State[key]) State[key] += elapsed;
-      }
+      State.pauseDuration += now() - State.pausedAt;
+      State.pausedAt = null;
       State.mediaRecorder.resume();
       VAD.start();
     },
@@ -257,6 +275,7 @@
     },
 
     resetSpeechTracking() {
+      State.playbackTexts = new Set();
       State.firstVoice = State.lastVoice = 0;
       State.hadSpeechSinceResume = false;
       State.maxRmsSinceResume = 0;
@@ -292,7 +311,7 @@
 
       const speechStartThreshold = State.noiseFloor * VADParams.speechStartMargin;
       const speechStopThreshold = State.noiseFloor * VADParams.speechStopMargin;
-      const t = now();
+      const t = captureNow();
 
       if (State.levelEMA >= speechStartThreshold) {
         if (!State.isSpeech) {
@@ -304,6 +323,7 @@
         State.maxRmsSinceResume = Math.max(State.maxRmsSinceResume, rms);
         State.totalSpeechFrames++;
         State.lastVoice = t;
+        if (playing && State.duplex) State.playbackTexts.add(current.text);
 
         if (!State.hadSpeechSinceResume && (t - State.speechStartTime > Limits.minVoiceMs)) {
           State.hadSpeechSinceResume = true;
@@ -324,11 +344,18 @@
         State.silenceStart = t;
       }
 
+      if (playing && State.duplex) updateVolume(current);
+      if (tail) checkTail();
       const chunkLongEnough = t - State.recordingStart > Limits.minChunkDuration;
       const silence = !State.isSpeech && State.hadSpeechSinceResume && State.silenceStart &&
         t - State.silenceStart >= Limits.minSilenceMs;
       if ((chunkLongEnough && silence) || t - State.recordingStart >= Limits.maxChunkDuration) {
         Recorder.finishChunk(!silence);
+      } else if (current?.ready && !tail && !State.isSpeech && !State.hadSpeechSinceResume &&
+                 t - State.recordingStart >= Limits.minVoiceMs) {
+        // Check a fresh VAD sample before playing. A forced cut also starts
+        // a new clip, so give the detector time to recognise continuous speech.
+        current.ready();
       }
     },
   };
@@ -338,6 +365,7 @@
   let active = 0;
   function enqueueUpload(blob) {
     uploads.push({ blob, primary, target, diarize: $('diarize').checked,
+      playbackTexts: State.playbackTexts,
       firstVoice: State.firstVoice, lastVoice: State.lastVoice, forced: State.forced });
     if (uploads.length >= 8 && State.recording) {
       Recorder.stop();
@@ -397,6 +425,27 @@
   const speech = [];
   let current = null;
   let playing = false;
+  function updateVolume(task) {
+    const volume = State.isSpeech ? 0.25 : 1;
+    if (task.volume === volume) return;
+    task.volume = volume;
+    task.gain.gain.setTargetAtTime(volume, task.gain.context.currentTime, 0.015);
+  }
+
+  // Scope the comparison to audio heard during this clip, even if ASR is slow.
+  function possibleEcho(text, playbackTexts) {
+    if (!playbackTexts.size) return false;
+    const normalize = value => value.normalize('NFKC').toLowerCase()
+      .replace(/[^\p{L}\p{M}\p{N}]+/gu, ' ').trim();
+    const heard = normalize(text);
+    if (!heard) return false;
+    for (const value of playbackTexts) {
+      const spoken = normalize(value);
+      if (spoken === heard || (heard.length >= 12 && spoken.includes(heard))) return true;
+    }
+    return false;
+  }
+
   function cancelSpeech() {
     speech.length = 0;
     if (current) {
@@ -408,6 +457,13 @@
     if (current !== task) return;
     current = null;
     clearTimeout(task.timeout);
+    if (task.mediaNode) task.mediaNode.disconnect();
+    if (task.gain) task.gain.disconnect();
+    if (task.source) {
+      task.source.onended = null;
+      if (task.started) task.source.stop();
+      task.source.disconnect();
+    }
     if (task.url) URL.revokeObjectURL(task.url);
     if (task.audio) {
       task.audio.onended = task.audio.onerror = null;
@@ -440,17 +496,57 @@
       const blob = await response.blob();
       if (current !== task) return;
       clearTimeout(task.timeout);
-      task.url = URL.createObjectURL(blob);
-      task.audio = new Audio(task.url);
-      task.audio.onended = () => finishSpeech(task);
-      task.audio.onerror = failed;
       task.timeout = setTimeout(failed, 120000);
-      playing = true;
-      Recorder.pause();
-      task.row.classList.add('playing');
-      task.row.querySelector('.replay').textContent = 'Arrêter';
-      status();
-      await task.audio.play();
+      if (State.recording && State.duplex) {
+        // Use the same Web Audio context for microphone analysis and TTS output.
+        const context = State.audioContext;
+        let buffer;
+        try {
+          buffer = await context.decodeAudioData(await blob.arrayBuffer());
+        } catch {
+          if (current !== task) return;
+          // Some browsers support the container only via HTMLAudioElement.
+          console.info('[translate-rt] TTS via MediaElementAudioSourceNode');
+        }
+        if (current !== task) return;
+        task.gain = context.createGain();
+        task.gain.connect(context.destination);
+        if (buffer) {
+          task.source = context.createBufferSource();
+          task.source.buffer = buffer;
+          task.source.connect(task.gain);
+          task.source.onended = () => finishSpeech(task);
+        }
+      }
+      if (!task.source) {
+        task.url = URL.createObjectURL(blob);
+        task.audio = new Audio(task.url);
+        task.audio.onended = () => finishSpeech(task);
+        task.audio.onerror = failed;
+        if (task.gain) {
+          task.mediaNode = task.gain.context.createMediaElementSource(task.audio);
+          task.mediaNode.connect(task.gain);
+        }
+      }
+      const play = async () => {
+        task.ready = null;
+        playing = true;
+        if (task.gain) updateVolume(task);
+        else Recorder.pause();
+        task.row.classList.add('playing');
+        task.row.querySelector('.replay').textContent = 'Arrêter';
+        status();
+        try {
+          if (task.gain?.context.state === 'suspended') await task.gain.context.resume();
+          if (current !== task) return;
+          if (task.source) {
+            task.source.start();
+            task.started = true;
+          } else await task.audio.play();
+        } catch { failed(); }
+      };
+      if (task.automatic && State.recording && !State.duplex) task.ready = play;
+      else await play();
     } catch { failed(); }
   }
   tts.checked = read('ttsEnabled') === 'true';
@@ -539,7 +635,6 @@
   let tail = null;
   function flushTail() {
     if (!tail) return;
-    clearTimeout(tail.timer);
     scheduleTranslation(tail.job);
     tail = null;
   }
@@ -552,15 +647,10 @@
       if (next.firstVoice > tail.deadline) flushTail();
       return;
     }
-    const remaining = tail.deadline - now();
-    if (remaining > 0) {
-      tail.timer = setTimeout(checkTail, remaining);
-    } else if (VAD._shouldSendChunk() && State.firstVoice <= tail.deadline) {
-      // The next clip is still recording or waiting for onstop.
-      return;
-    } else if (State.isSpeech && State.speechStartTime <= tail.deadline && State.recording) {
-      tail.timer = setTimeout(checkTail, VADParams.intervalMs);
-    } else flushTail();
+    if (captureNow() < tail.deadline) return;
+    if (VAD._shouldSendChunk() && State.firstVoice <= tail.deadline) return;
+    if (State.isSpeech && State.speechStartTime <= tail.deadline && State.recording) return;
+    flushTail();
   }
 
   function splitTail(text, source, forced) {
@@ -608,6 +698,12 @@
   function processSegment(segment) {
     const { result, primary, target, firstVoice, lastVoice, forced } = segment;
     const message = translationFor(result, primary, target);
+    if (message && possibleEcho(message.original, segment.playbackTexts)) {
+      // Preserve possible human repetitions without feeding them back to TTS.
+      flushTail();
+      render(segment, message, false, true);
+      return;
+    }
     if (!message || message.source === 'und' || message.source === message.output ||
         result['translation_' + message.output]) {
       flushTail();
@@ -638,7 +734,7 @@
     }
   }
 
-  function render({ result, target }, message, defer = false) {
+  function render({ result, target }, message, defer = false, echo = false) {
     let { original } = message;
     const { source, output } = message;
     const speaker = speakerLabel(result.diarization?.identifier);
@@ -664,6 +760,7 @@
     };
     const replay = child(meta, 'button', 'Écouter', 'replay');
     replay.onclick = () => {
+      if (State.starting) return;
       const stop = current?.row === row;
       cancelSpeech();
       if (!stop) { speech.push({ text: entry.translated, row }); nextSpeech(); }
@@ -705,7 +802,7 @@
           detail.dir = 'auto';
           if (autoplay && State.recording && tts.checked) {
             if (speech.length >= 5) warn('Retard de lecture. Utilisez Écouter pour ce message.');
-            else { speech.push({ text: value, row }); nextSpeech(); }
+            else { speech.push({ text: value, row, automatic: true }); nextSpeech(); }
           }
         }
         if (pinned) $('latest').onclick();
@@ -713,7 +810,10 @@
     };
     retry.onclick = () => scheduleTranslation(job, true);
     // Older APIs may already have translated the segment.
-    if (defer) label.textContent = prefix() + ' · Suite attendue…';
+    if (echo) {
+      label.textContent = prefix() + ' · Écho possible';
+      retry.hidden = source === output;
+    } else if (defer) label.textContent = prefix() + ' · Suite attendue…';
     else if (source === output || result['translation_' + output]) job.complete(message.translated, !!message.ttsText);
     else scheduleTranslation(job);
     if (follow) $('latest').onclick();
