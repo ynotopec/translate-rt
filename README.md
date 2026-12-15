@@ -58,8 +58,11 @@ When reading older messages, use the jump button to follow the conversation agai
 
 The browser requests mono audio at the device’s default capture rate and prefers Opus at
 32 kbps. Actual settings depend on the browser and device. Segments close
-after 700 ms of detected silence (minimum segment 1 s) or at 6.5 s. Stop
-also sends shorter voice-qualified clips. Two uploads can run concurrently.
+after 700 ms of detected silence (minimum segment 1 s) or 6.5 s from
+the onset of the first confirmed speech in the clip. Leading silence does
+not count against that speech window. Idle clips rotate after 6.5 s unless
+speech is starting. Total capture time per clip is capped at 13 s.
+Stop also sends shorter voice-qualified clips. Two uploads can run concurrently.
 At eight outstanding segments (including results waiting for earlier ones),
 capture stops with a warning and the queue drains in order.
 

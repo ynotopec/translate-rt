@@ -25,7 +25,8 @@ navigator.mediaDevices.getUserMedia = async ({audio}) => {
   const stream = ctx.createMediaStreamDestination();
   const tone = ctx.createOscillator();
   tone.connect(stream);
-  tone.start();
+  window.startTone = () => tone.start();
+  if (!window.delayTone) startTone();
   window.mute = () => tone.stop();
   await ctx.resume();
   return stream.stream;
@@ -372,6 +373,24 @@ def run(browser):
     page.evaluate('requests[2].reply({})')
     expect(page.locator('#status')).to_have_text('Lecture · micro en pause')
     page.click('#recordButton')
+
+    # A two-second utterance after five seconds of quiet crosses the old
+    # recording-based cut. It must remain in one upload, sent after silence.
+    page.reload()
+    page.evaluate('window.delayTone = true')
+    page.click('#recordButton')
+    expect(page.locator('#status')).to_have_text('À l’écoute')
+    page.wait_for_timeout(5000)
+    page.evaluate('startTone()')
+    page.wait_for_timeout(2100)
+    assert page.evaluate('requests.length') == 0
+    page.evaluate('mute()')
+    wait_for_request('requests.length === 1')
+    assert page.evaluate('requests[0].url') == '/api/upload'
+    page.evaluate('requests[0].reply({transcription:"", diarization:{noise:true}})')
+    page.click('#recordButton')
+    expect(page.locator('#status')).to_have_text('Micro arrêté')
+    assert page.evaluate('requests.length') == 1
     assert not errors, errors
     page.close()
 
