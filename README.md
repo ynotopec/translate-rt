@@ -44,6 +44,19 @@ At eight outstanding segments (including results waiting for earlier ones),
 capture stops with a warning and the queue drains in order.
 
 Each accepted transcript appears immediately, even when originals are hidden.
+After a forced cut without final punctuation, a trailing comma or similar
+punctuation, or certain unfinished expressions in French, English or Spanish,
+the browser marks only the last fragment “Suite attendue…”. Complete sentences
+go straight to translation. If speech resumes within 1.5 s of the last voice
+activity, the browser waits for the next transcript and joins it to that row
+before translation and playback. The language must match. A change of speaker ID normally
+ends the fragment, except for strong grammatical links such as “si vous” +
+“êtes disponible”. A merged row then shows both labels in the UI and export
+(“?” for a missing ID). Silence, a language change, noise,
+an upload error or the end of recording releases the fragment. Each fragment
+can wait for at most one more clip. These local heuristics may miss a split
+or join distinct utterances, especially without speaker identification.
+
 The browser translates text separately, one request at a time (six waiting
 segments maximum). After a failure or a 12-second browser timeout, automatic
 translation pauses for 15 seconds. The next new segment after that interval

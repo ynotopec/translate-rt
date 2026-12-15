@@ -21,6 +21,7 @@ navigator.mediaDevices.getUserMedia = async () => {
   const tone = ctx.createOscillator();
   tone.connect(stream);
   tone.start();
+  window.mute = () => tone.stop();
   await ctx.resume();
   return stream.stream;
 };
@@ -154,6 +155,72 @@ def run(browser):
     page.evaluate("requests[11].reply({translation:'Hola'})")
     expect(page.locator('.text')).to_have_text(['Hola', 'Dos', 'Tres', 'Quatre'])
     expect(page.locator('.source')).to_have_text(['Bonjour', 'Cuatro'])
+    # Capture two adjacent chunks before ASR answers. The second may take
+    # longer than the silence window to finish or to reach the browser.
+    def cut():
+        page.wait_for_timeout(800)
+        page.evaluate('''() => {
+          const previous = performance.now.bind(performance);
+          performance.now = () => previous() + 7000;
+        }''')
+
+    def reply(index, text, speaker='A'):
+        page.evaluate('''([i, text, identifier]) => requests[i].reply({
+          transcription:text, detected_lang:'fr', diarization:{identifier}
+        })''', [index, text, speaker])
+
+    page.click('#recordButton')
+    expect(page.locator('#status')).to_have_text('À l’écoute')
+    cut()
+    wait_for_request('requests.length === 13')
+    cut()
+    wait_for_request('requests.length === 14')
+    reply(12, 'Bonjour. Je voudrais savoir si vous.')
+    expect(page.locator('.text')).to_have_text(
+        ['Hola', 'Dos', 'Tres', 'Quatre', 'Bonjour.', 'Je voudrais savoir si vous.'])
+    assert page.evaluate('JSON.parse(requests[14].init.body).text') == 'Bonjour.'
+    page.evaluate("requests[14].reply({translation:'Buenos días.'})")
+    expect(page.locator('.text').nth(4)).to_have_text('Buenos días.')
+    assert page.evaluate('requests.length') == 15
+    # A strong grammatical link survives a changed diarization label.
+    reply(13, 'êtes disponible demain ?', 'B')
+    joined = 'Je voudrais savoir si vous êtes disponible demain ?'
+    expect(page.locator('.text').last).to_have_text(joined)
+    assert page.evaluate('JSON.parse(requests[15].init.body).text') == joined
+    page.evaluate("requests[15].reply({translation:'¿Está disponible mañana?'})")
+    expect(page.locator('.source').last).to_have_text(joined)
+    expect(page.locator('.meta').last).to_contain_text('Locuteur 1 / Locuteur 2')
+
+    cut()
+    wait_for_request('requests.length === 17')
+    reply(16, 'Je pensais que')
+    expect(page.locator('.text').last).to_have_text('Je pensais que')
+    page.wait_for_timeout(800)
+    page.click('#recordButton')
+    wait_for_request('requests.length === 18')
+    assert page.evaluate('requests[17].url') == '/api/upload'
+    reply(17, 'Oui', 'B')
+    wait_for_request('requests.length === 19')
+    assert page.evaluate('JSON.parse(requests[18].init.body).text') == 'Je pensais que'
+    page.evaluate("requests[18].reply({translation:'Pensaba que'})")
+    wait_for_request('requests.length === 20')
+    assert page.evaluate('JSON.parse(requests[19].init.body).text') == 'Oui'
+    page.evaluate("requests[19].reply({translation:'Sí'})")
+    expect(page.locator('.text').last).to_have_text('Sí')
+    # No continuation: release the original once without waiting for another upload.
+    page.click('#recordButton')
+    expect(page.locator('#status')).to_have_text('À l’écoute')
+    cut()
+    wait_for_request('requests.length === 21')
+    page.evaluate('mute()')
+    reply(20, 'Nous attendons le train')
+    expect(page.locator('.text').last).to_have_text('Nous attendons le train')
+    assert page.evaluate('requests.length') == 21
+    wait_for_request('requests.length === 22')
+    assert page.evaluate('JSON.parse(requests[21].init.body).text') == 'Nous attendons le train'
+    page.click('#recordButton')
+    expect(page.locator('#status')).to_have_text('Micro arrêté')
+    assert page.evaluate('requests.length') == 22
     assert not errors, errors
     page.close()
 

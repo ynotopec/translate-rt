@@ -126,7 +126,7 @@
   for (const id of ['face', 'original', 'size']) $(id).onchange = appearance;
 
   const Limits = {
-    minChunkDuration: 1000, maxChunkDuration: 6500, minSilenceMs: 700,
+    minChunkDuration: 1000, maxChunkDuration: 6500, continuationMs: 1500, minSilenceMs: 700,
     minVoiceMs: 250, minSpeechRms: .012, minSpeechFrames: 5,
   };
   const VADParams = {
@@ -177,6 +177,7 @@
           const blob = new Blob(chunks.splice(0), { type: recorder.mimeType || 'audio/webm' });
           if (State.send && blob.size) enqueueUpload(blob);
           State.closing = false;
+          if (!uploads.length && (!State.send || !blob.size)) flushTail();
           if (State.recording) {
             try { Recorder.beginChunk(); }
             catch { warn('Impossible de reprendre le micro.'); Recorder.stop(); }
@@ -206,10 +207,11 @@
       if (playing) Recorder.pause();
       else VAD.start();
     },
-    finishChunk() {
+    finishChunk(forced = false) {
       VAD.stop();
       if (State.mediaRecorder?.state === 'inactive') return;
       State.send = VAD._shouldSendChunk();
+      State.forced = forced;
       State.closing = true;
       State.mediaRecorder.stop();
     },
@@ -255,6 +257,7 @@
     },
 
     resetSpeechTracking() {
+      State.firstVoice = State.lastVoice = 0;
       State.hadSpeechSinceResume = false;
       State.maxRmsSinceResume = 0;
       State.totalSpeechFrames = 0;
@@ -300,9 +303,11 @@
         State.silenceStart = 0;
         State.maxRmsSinceResume = Math.max(State.maxRmsSinceResume, rms);
         State.totalSpeechFrames++;
+        State.lastVoice = t;
 
         if (!State.hadSpeechSinceResume && (t - State.speechStartTime > Limits.minVoiceMs)) {
           State.hadSpeechSinceResume = true;
+          State.firstVoice = State.speechStartTime;
         }
       } else if (State.levelEMA <= speechStopThreshold) {
         if (!State.silenceStart) State.silenceStart = t;
@@ -323,7 +328,7 @@
       const silence = !State.isSpeech && State.hadSpeechSinceResume && State.silenceStart &&
         t - State.silenceStart >= Limits.minSilenceMs;
       if ((chunkLongEnough && silence) || t - State.recordingStart >= Limits.maxChunkDuration) {
-        Recorder.finishChunk();
+        Recorder.finishChunk(!silence);
       }
     },
   };
@@ -332,7 +337,8 @@
   const uploads = [];
   let active = 0;
   function enqueueUpload(blob) {
-    uploads.push({ blob, primary, target, diarize: $('diarize').checked });
+    uploads.push({ blob, primary, target, diarize: $('diarize').checked,
+      firstVoice: State.firstVoice, lastVoice: State.lastVoice, forced: State.forced });
     if (uploads.length >= 8 && State.recording) {
       Recorder.stop();
       warn('Service ralenti. Micro arrêté pour terminer les transcriptions en attente.');
@@ -342,8 +348,10 @@
   function pump() {
     while (uploads[0]?.done) {
       const job = uploads.shift();
-      if (job.error) warn(job.error);
-      else render(job);
+      if (job.error) {
+        flushTail();
+        warn(job.error);
+      } else processSegment(job);
     }
     for (const job of uploads) {
       if (active >= 2) break;
@@ -527,22 +535,119 @@
   $('latest').onclick = () => { log.scrollTop = log.scrollHeight; $('latest').hidden = true; };
   log.onscroll = () => { if (nearBottom()) $('latest').hidden = true; };
 
-  function render({ result, primary, target }) {
-    const message = translationFor(result, primary, target);
-    if (!message) return;
-    const { original, source, output } = message;
-    const id = result.diarization?.identifier;
-    if (id && !voices.has(id)) {
+  // Only the last visible row may be waiting for a continuation.
+  let tail = null;
+  function flushTail() {
+    if (!tail) return;
+    clearTimeout(tail.timer);
+    scheduleTranslation(tail.job);
+    tail = null;
+  }
+
+  function checkTail() {
+    if (!tail) return;
+    // Use microphone time, even if ASR replies arrive late or out of order.
+    const next = uploads[0];
+    if (next) {
+      if (next.firstVoice > tail.deadline) flushTail();
+      return;
+    }
+    const remaining = tail.deadline - now();
+    if (remaining > 0) {
+      tail.timer = setTimeout(checkTail, remaining);
+    } else if (VAD._shouldSendChunk() && State.firstVoice <= tail.deadline) {
+      // The next clip is still recording or waiting for onstop.
+      return;
+    } else if (State.isSpeech && State.speechStartTime <= tail.deadline && State.recording) {
+      tail.timer = setTimeout(checkTail, VADParams.intervalMs);
+    } else flushTail();
+  }
+
+  function splitTail(text, source, forced) {
+    // A terminal period is sometimes inserted by ASR after a dangling word.
+    const endings = {
+      fr: /(?:^|\s)(?:si vous|si tu|parce que|afin de|pour que|que|avec|dans|pour|de|du|le|la|les|une?)\.?$/iu,
+      en: /(?:^|\s)(?:if you|because|that the|with|for|to|of|the|an?)\.?$/iu,
+      es: /(?:^|\s)(?:porque|para que|que|con|para|de|del|el|la|los|las|una?)\.?$/iu,
+    };
+    const dangling = endings[source]?.test(text);
+    if (!dangling && !/[,，:…–—-]$/u.test(text) &&
+        (!forced || /[.!?。！？]["'»”)]*$/u.test(text))) return [text, ''];
+    let index = 0;
+    for (const match of text.matchAll(/[.!?。！？]["'»”)]*\s+|[。！？]/gu)) {
+      index = match.index + match[0].length;
+    }
+    return [text.slice(0, index).trim(), text.slice(index).trim()];
+  }
+
+  // A speaker label may drift mid-sentence. Cross that boundary only
+  // for a recognisable grammatical connection, never just a short pause.
+  function strongContinuation(source, left, right) {
+    const rules = {
+      fr: [
+        [/(?:^|\s)vous$/iu, /^(?:êtes|avez|pouvez|voulez|souhaitez|allez|savez|devez)\b/iu],
+        [/(?:^|\s)tu$/iu, /^(?:es|as|peux|veux|vas|sais|dois)\b/iu],
+        [/(?:^|\s)que$/iu, /^(?:je|nous|vous|tu|il|elle|on|ils|elles)\s+\p{L}/iu],
+      ],
+      en: [[/(?:^|\s)you$/iu, /^(?:are|have|can|will|would|could|should)\b/iu]],
+      es: [[/(?:^|\s)que$/iu, /^(?:usted|ustedes|nosotros|ellos|ellas)\s+\p{L}/iu]],
+    };
+    return rules[source]?.some(([end, start]) =>
+      end.test(left.replace(/[.,…]$/u, '')) && start.test(right));
+  }
+
+  function speakerLabel(id) {
+    if (!id) return '';
+    if (!voices.has(id)) {
       if (voices.size >= 5000) voices.delete(voices.keys().next().value);
       voices.set(id, nextVoice++);
     }
-    const speaker = id ? 'Locuteur ' + voices.get(id) : '';
+    return 'Locuteur ' + voices.get(id);
+  }
+
+  function processSegment(segment) {
+    const { result, primary, target, firstVoice, lastVoice, forced } = segment;
+    const message = translationFor(result, primary, target);
+    if (!message || message.source === 'und' || message.source === message.output ||
+        result['translation_' + message.output]) {
+      flushTail();
+      if (message) render(segment, message);
+      return;
+    }
+    const { original, source, output } = message;
+    const speaker = result.diarization?.identifier;
+    const changedSpeaker = tail && speaker !== tail.speaker;
+    if (tail && (firstVoice > tail.deadline || source !== tail.source || output !== tail.job.output ||
+        (changedSpeaker && !strongContinuation(source, tail.job.original, original)))) flushTail();
+
+    // Stop drains the final upload. Never hold an unpunctuated monologue indefinitely.
+    const canWait = uploads.length || State.recording || (State.closing && State.send);
+    const [complete, fragment] = canWait ? splitTail(original, source, forced) : [original, ''];
+    if (tail) {
+      const separator = /[\u3040-\u30ff\u3400-\u9fff]$/u.test(tail.job.original) ? '' : ' ';
+      const joined = tail.job.original.replace(/\.$/u, '') + separator + (complete || original);
+      tail.job.replaceOriginal(joined, changedSpeaker, speaker);
+      flushTail();
+      if (!complete) return;
+    } else if (complete) render(segment, { ...message, original: complete });
+
+    if (fragment) {
+      const job = render(segment, { ...message, original: fragment }, true);
+      tail = { job, speaker, source, deadline: lastVoice + Limits.continuationMs };
+      checkTail();
+    }
+  }
+
+  function render({ result, target }, message, defer = false) {
+    let { original } = message;
+    const { source, output } = message;
+    const speaker = speakerLabel(result.diarization?.identifier);
     const follow = nearBottom();
     const row = document.createElement('article');
     row.className = output === target ? 'message outgoing' : 'message';
     const meta = child(row, 'div', '', 'meta');
     const label = child(meta, 'span', '');
-    const prefix = (speaker ? speaker + ' · ' : '') + (source === 'und' ? '?' : source.toUpperCase());
+    const prefix = () => (entry.speaker ? entry.speaker + ' · ' : '') + (source === 'und' ? '?' : source.toUpperCase());
     const entry = { speaker, translated: original, original, phrase: original,
       timestamp: new Date().toISOString(), source, output };
     history.push(entry);
@@ -572,17 +677,24 @@
 
     const job = {
       row, original, output, session,
+      replaceOriginal(value, changedSpeaker, nextId) {
+        if (changedSpeaker) entry.speaker = (speaker || '?') + ' / ' + (speakerLabel(nextId) || '?');
+        original = value;
+        job.original = value;
+        Object.assign(entry, { original: value, translated: value, phrase: value });
+        text.textContent = value;
+      },
       pending() {
         retry.hidden = true;
-        label.textContent = prefix + ' · Traduction…';
+        label.textContent = prefix() + ' · Traduction…';
       },
       unavailable() {
-        label.textContent = prefix + ' · Original';
+        label.textContent = prefix() + ' · Original';
         retry.hidden = false;
       },
       complete(value, autoplay) {
         const pinned = nearBottom();
-        label.textContent = prefix + ' → ' + output.toUpperCase();
+        label.textContent = prefix() + ' → ' + output.toUpperCase();
         entry.translated = value;
         text.textContent = value;
         text.lang = output;
@@ -601,10 +713,12 @@
     };
     retry.onclick = () => scheduleTranslation(job, true);
     // Older APIs may already have translated the segment.
-    if (source === output || result['translation_' + output]) job.complete(message.translated, !!message.ttsText);
+    if (defer) label.textContent = prefix() + ' · Suite attendue…';
+    else if (source === output || result['translation_' + output]) job.complete(message.translated, !!message.ttsText);
     else scheduleTranslation(job);
     if (follow) $('latest').onclick();
     else $('latest').hidden = false;
+    return job;
   }
 
   $('clear').onclick = () => {
