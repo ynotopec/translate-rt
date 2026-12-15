@@ -11,6 +11,9 @@
   const names = new Map(languages.map(option => [option.value, option.textContent]));
   const read = key => { try { return localStorage.getItem(key); } catch { return null; } };
   const save = (key, value) => { try { localStorage.setItem(key, value); } catch {} };
+  const pauseDuringSpeech = $('pauseDuringSpeech');
+  pauseDuringSpeech.checked = read('pauseDuringSpeech') === 'true';
+  pauseDuringSpeech.onchange = () => save('pauseDuringSpeech', pauseDuringSpeech.checked);
   const savedLanguage = (key, fallback) => names.has(read(key)) ? read(key) : fallback;
   let primary = savedLanguage('primaryLang', 'fr');
   let target = savedLanguage('targetLang', 'en');
@@ -40,11 +43,13 @@
     mic.disabled = starting || (!recording && pending);
     mic.classList.toggle('live', recording);
     mic.querySelector('span').textContent = recording ? 'Arrêter' : 'Démarrer';
+    pauseDuringSpeech.disabled = recording || starting;
     $('clear').disabled = $('diarize').disabled = recording || starting || pending;
     $('saveLogButton').disabled = !history.length || pending;
     for (const id of ['primary', 'target', 'swap']) $(id).disabled = recording || starting;
-    $('status').classList.toggle('live', recording && !playing);
+    $('status').classList.toggle('live', recording && (!playing || State.duplex));
     $('status').textContent = starting ? 'Autorisez le micro…'
+      : playing && recording && State.duplex ? 'Lecture · micro actif'
       : playing ? (recording ? 'Lecture · micro en pause' : 'Lecture en cours')
       : recording ? (pending ? 'Écoute · transcription…' : 'À l’écoute')
       : pending ? 'Transcription en cours…' : 'Micro arrêté';
@@ -159,6 +164,8 @@
           noiseSuppression: true, echoCancellation: true, autoGainControl: true,
           channelCount: 1, sampleRate: { ideal: 16000 },
         } });
+        const echo = State.stream.getAudioTracks()[0].getSettings?.().echoCancellation;
+        State.duplex = !pauseDuringSpeech.checked && (echo === true || echo === 'all');
         const context = State.audioContext = new AudioContext();
         await context.resume();
         State.analyser = context.createAnalyser();
@@ -210,7 +217,7 @@
       VAD.resetSpeechTracking();
       State.mediaRecorder.start();
       State.recordingStart = captureNow();
-      if (playing) Recorder.pause();
+      if (playing && !State.duplex) Recorder.pause();
       else VAD.start();
     },
     finishChunk(forced = false) {
@@ -261,6 +268,7 @@
     },
 
     resetSpeechTracking() {
+      State.playbackTexts = new Set();
       State.firstVoice = State.lastVoice = 0;
       State.hadSpeechSinceResume = false;
       State.maxRmsSinceResume = 0;
@@ -308,6 +316,7 @@
         State.maxRmsSinceResume = Math.max(State.maxRmsSinceResume, rms);
         State.totalSpeechFrames++;
         State.lastVoice = t;
+        if (playing && State.duplex) State.playbackTexts.add(current.text);
 
         if (!State.hadSpeechSinceResume && (t - State.speechStartTime > Limits.minVoiceMs)) {
           State.hadSpeechSinceResume = true;
@@ -328,6 +337,7 @@
         State.silenceStart = t;
       }
 
+      if (playing && State.duplex) updateVolume(current);
       if (tail) checkTail();
       const chunkLongEnough = t - State.recordingStart > Limits.minChunkDuration;
       const silence = !State.isSpeech && State.hadSpeechSinceResume && State.silenceStart &&
@@ -348,6 +358,7 @@
   let active = 0;
   function enqueueUpload(blob) {
     uploads.push({ blob, primary, target, diarize: $('diarize').checked,
+      playbackTexts: State.playbackTexts,
       firstVoice: State.firstVoice, lastVoice: State.lastVoice, forced: State.forced });
     if (uploads.length >= 8 && State.recording) {
       Recorder.stop();
@@ -407,6 +418,25 @@
   const speech = [];
   let current = null;
   let playing = false;
+  function updateVolume(task) {
+    const volume = State.isSpeech ? 0.25 : 1;
+    if (task.audio.volume !== volume) task.audio.volume = volume;
+  }
+
+  // Scope the comparison to audio heard during this clip, even if ASR is slow.
+  function possibleEcho(text, playbackTexts) {
+    if (!playbackTexts.size) return false;
+    const normalize = value => value.normalize('NFKC').toLowerCase()
+      .replace(/[^\p{L}\p{M}\p{N}]+/gu, ' ').trim();
+    const heard = normalize(text);
+    if (!heard) return false;
+    for (const value of playbackTexts) {
+      const spoken = normalize(value);
+      if (spoken === heard || (heard.length >= 12 && spoken.includes(heard))) return true;
+    }
+    return false;
+  }
+
   function cancelSpeech() {
     speech.length = 0;
     if (current) {
@@ -458,13 +488,14 @@
       const play = async () => {
         task.ready = null;
         playing = true;
-        Recorder.pause();
+        if (State.recording && State.duplex) updateVolume(task);
+        else Recorder.pause();
         task.row.classList.add('playing');
         task.row.querySelector('.replay').textContent = 'Arrêter';
         status();
         try { await task.audio.play(); } catch { failed(); }
       };
-      if (task.automatic && State.recording) task.ready = play;
+      if (task.automatic && State.recording && !State.duplex) task.ready = play;
       else await play();
     } catch { failed(); }
   }
@@ -617,6 +648,12 @@
   function processSegment(segment) {
     const { result, primary, target, firstVoice, lastVoice, forced } = segment;
     const message = translationFor(result, primary, target);
+    if (message && possibleEcho(message.original, segment.playbackTexts)) {
+      // Preserve possible human repetitions without feeding them back to TTS.
+      flushTail();
+      render(segment, message, false, true);
+      return;
+    }
     if (!message || message.source === 'und' || message.source === message.output ||
         result['translation_' + message.output]) {
       flushTail();
@@ -647,7 +684,7 @@
     }
   }
 
-  function render({ result, target }, message, defer = false) {
+  function render({ result, target }, message, defer = false, echo = false) {
     let { original } = message;
     const { source, output } = message;
     const speaker = speakerLabel(result.diarization?.identifier);
@@ -722,7 +759,10 @@
     };
     retry.onclick = () => scheduleTranslation(job, true);
     // Older APIs may already have translated the segment.
-    if (defer) label.textContent = prefix() + ' · Suite attendue…';
+    if (echo) {
+      label.textContent = prefix() + ' · Écho possible';
+      retry.hidden = source === output;
+    } else if (defer) label.textContent = prefix() + ' · Suite attendue…';
     else if (source === output || result['translation_' + output]) job.complete(message.translated, !!message.ttsText);
     else scheduleTranslation(job);
     if (follow) $('latest').onclick();

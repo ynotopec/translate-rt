@@ -23,6 +23,8 @@ navigator.mediaDevices.getUserMedia = async () => {
   tone.start();
   window.mute = () => tone.stop();
   await ctx.resume();
+  const track = stream.stream.getAudioTracks()[0];
+  track.getSettings = () => ({echoCancellation: window.echoEnabled});
   return stream.stream;
 };
 window.Audio = class {
@@ -274,6 +276,63 @@ def run(browser):
     wait_for_request('requests.length === 4')
     assert page.evaluate('JSON.parse(requests[3].init.body).text') == joined
     expect(page.locator('.text')).to_have_text(joined)
+
+    # Full duplex: live microphone, ducking, delayed ASR echo and manual retry.
+    page.reload()
+    page.evaluate('window.echoEnabled = true')
+    page.check('#toggleTTS')
+    page.click('#recordButton')
+    expect(page.locator('#status')).to_have_text('À l’écoute')
+    cut()
+    wait_for_request('requests.length === 1')
+    reply(0, 'Bonjour à tous.')
+    wait_for_request('requests.length === 2')
+    page.evaluate("requests[1].reply({translation:'¡Hola a todos!'})")
+    wait_for_request('requests.length === 3')
+    page.evaluate('requests[2].reply({})')
+    expect(page.locator('#status')).to_have_text('Lecture · micro actif')
+    wait_for_request('audioPlaying.volume === 0.25')
+    cut()
+    wait_for_request('requests.length === 4')
+    assert page.evaluate('requests[3].url') == '/api/upload'
+    page.wait_for_timeout(700)
+    page.evaluate('mute()')
+    wait_for_request('audioPlaying.volume === 1')
+    wait_for_request('requests.length === 5')
+    page.evaluate('audioPlaying.onended()')
+    page.evaluate("requests[3].reply({transcription:'HOLA a todos.', detected_lang:'es'})")
+    expect(page.locator('.meta').last).to_contain_text('Écho possible')
+    assert page.evaluate('requests.length') == 5
+    reply(4, 'Une autre phrase.')
+    wait_for_request('requests.length === 6')
+    assert page.evaluate('JSON.parse(requests[5].init.body).text') == 'Une autre phrase.'
+    page.click('#recordButton')
+    page.evaluate("requests[5].reply({translation:'Otra frase.'})")
+    expect(page.locator('.text').last).to_have_text('Otra frase.')
+    page.locator('.retry:visible').click()
+    wait_for_request('requests.length === 7')
+    assert page.evaluate('JSON.parse(requests[6].init.body).text') == 'HOLA a todos.'
+    page.evaluate("requests[6].reply({translation:'Bonjour à tous.'})")
+    expect(page.locator('.text').nth(1)).to_have_text('Bonjour à tous.')
+    assert page.evaluate('requests.length') == 7
+
+    # Opt out even on an AEC-capable device. Reload must retain the choice.
+    page.click('#settings')
+    page.check('#pauseDuringSpeech')
+    page.reload()
+    expect(page.locator('#pauseDuringSpeech')).to_be_checked()
+    page.evaluate('window.echoEnabled = true')
+    page.click('#recordButton')
+    expect(page.locator('#status')).to_have_text('À l’écoute')
+    cut()
+    wait_for_request('requests.length === 1')
+    reply(0, 'Bonjour.')
+    wait_for_request('requests.length === 2')
+    page.locator('.replay').click()
+    wait_for_request('requests.length === 3')
+    page.evaluate('requests[2].reply({})')
+    expect(page.locator('#status')).to_have_text('Lecture · micro en pause')
+    page.click('#recordButton')
     assert not errors, errors
     page.close()
 

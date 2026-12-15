@@ -27,11 +27,21 @@ Choose the two languages and start the microphone. The arrows swap the pair.
 The browser remembers both languages and the automatic speech preference.
 Speaker recognition is enabled by default when configured. The browser ignores
 segments flagged as noise by this service. Automatic speech starts off for new
-users. Individual messages can be copied or played on demand. Automatic playback waits
-for a quiet clip with no pending sentence fragment. Continuous speech can
-delay playback and fill the bounded speech queue. Manual replay remains
-immediate. Playback pauses capture and the 1.5 s continuation window.
-Waiting for synthesis does not pause either. Stop closes the microphone immediately. Only pending audio uploads delay a new session.
+users. Individual messages can be copied or played on demand. When the microphone
+reports echo cancellation enabled (true or "all"), playback keeps capture
+active by default. Detected speech lowers playback volume to 25% until
+speech stops. Echo cancellation varies by browser, device and volume.
+During overlapping speech, a normalized match to the spoken text or an
+excerpt of at least 12 characters is marked “Écho possible”. It remains
+visible and exportable, with manual translation available. This heuristic
+may flag real repetitions or miss an inaccurate transcript.
+
+If you hear feedback, stop recording and enable “Mettre le micro en pause”
+in Options. This preference is saved locally. This mode is also used when
+echo cancellation is unconfirmed. Automatic playback then waits for a quiet
+clip with no pending fragment. Manual replay remains immediate. Playback
+pauses capture and the 1.5 s continuation window only in this mode.
+Waiting for synthesis never pauses capture. Stop closes the microphone immediately. Only pending audio uploads delay a new session.
 
 Options include larger text, hidden originals, a face-to-face view that rotates
 messages going to the second language, export and clear. The view retains
