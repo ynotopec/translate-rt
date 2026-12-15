@@ -42,8 +42,8 @@
     $('status').classList.toggle('live', recording && !playing);
     $('status').textContent = starting ? 'Autorisez le micro…'
       : playing ? (recording ? 'Lecture · micro en pause' : 'Lecture en cours')
-      : recording ? (pending ? 'Écoute · traduction…' : 'À l’écoute')
-      : pending ? 'Traduction en cours…' : 'Micro arrêté';
+      : recording ? (pending ? 'Écoute · transcription…' : 'À l’écoute')
+      : pending ? 'Transcription en cours…' : 'Micro arrêté';
   }
 
   function updatePair() {
@@ -186,6 +186,7 @@
         State.levelEMA = 0;
         State.noiseFloor = VADParams.initNoiseFloor;
         Recorder.beginChunk();
+        session++;
         State.recording = true;
       } catch (error) {
         Recorder.release();
@@ -334,7 +335,7 @@
     uploads.push({ blob, primary, target, diarize: $('diarize').checked });
     if (uploads.length >= 8 && State.recording) {
       Recorder.stop();
-      warn('Service ralenti. Micro arrêté pour terminer les traductions en attente.');
+      warn('Service ralenti. Micro arrêté pour terminer les transcriptions en attente.');
     }
     pump();
   }
@@ -367,17 +368,18 @@
       data.append('primary_lang', job.primary);
       data.append('target_lang', job.target);
       data.append('conversation', 'true');
+      data.append('transcribe_only', 'true');
       data.append('diarize', String(job.diarize));
       const response = await fetch(config.UPLOAD_URL || '/api/upload', {
         method: 'POST', headers: { 'X-Translate-RT': '1' }, body: data, signal: controller.signal,
       });
       if (!response.ok) {
-        job.error = 'Segment non traduit (HTTP ' + response.status + '). Vérifiez le service.';
+        job.error = 'Segment non transcrit (HTTP ' + response.status + '). Vérifiez le service.';
         return;
       }
       job.result = await response.json();
     } catch {
-      job.error = 'Segment non traduit. Vérifiez la connexion au service.';
+      job.error = 'Segment non transcrit. Vérifiez la connexion au service.';
     } finally {
       clearTimeout(timeout);
       job.blob = null;
@@ -449,6 +451,62 @@
     if (!tts.checked) cancelSpeech();
   };
 
+  // One independent FIFO preserves automatic speech order without holding an upload slot.
+  const translations = [];
+  let translationController = null;
+  let resumeAt = 0;
+  let session = 0;
+
+  function scheduleTranslation(job, manual = false) {
+    if ((!manual && now() < resumeAt) || translations.length >= 6) {
+      job.unavailable();
+      return;
+    }
+    job.pending();
+    translations.push({ ...job, manual });
+    drainTranslations();
+  }
+
+  async function drainTranslations() {
+    if (translationController) return;
+    try {
+      while (translations.length) {
+        const job = translations.shift();
+        if (!job.manual && now() < resumeAt) {
+          job.unavailable();
+          continue;
+        }
+        const controller = new AbortController();
+        translationController = controller;
+        const timer = setTimeout(() => controller.abort(), 12000);
+        try {
+          const response = await fetch('/api/translate-text', {
+            method: 'POST',
+            headers: { 'X-Translate-RT': '1', 'Content-Type': 'application/json' },
+            body: JSON.stringify({ text: job.original, target_lang: job.output }),
+            signal: controller.signal,
+          });
+          if (!response.ok) throw new Error('Translation unavailable');
+          const { translation } = await response.json();
+          if (typeof translation !== 'string' || !translation.trim()) throw new Error('Empty translation');
+          if (job.row.isConnected) {
+            resumeAt = 0;
+            job.complete(translation.trim(), !job.manual && job.session === session);
+          }
+        } catch {
+          if (job.row.isConnected) {
+            resumeAt = now() + 15000;
+            job.unavailable();
+          }
+        } finally {
+          clearTimeout(timer);
+        }
+      }
+    } finally {
+      translationController = null;
+    }
+  }
+
   function translationFor(result, primary, target) {
     const original = String(result?.transcription || '').trim();
     if (!original || result.diarization?.noise) return null;
@@ -472,7 +530,7 @@
   function render({ result, primary, target }) {
     const message = translationFor(result, primary, target);
     if (!message) return;
-    const { original, translated, source, output, ttsText } = message;
+    const { original, source, output } = message;
     const id = result.diarization?.identifier;
     if (id && !voices.has(id)) {
       if (voices.size >= 5000) voices.delete(voices.keys().next().value);
@@ -483,13 +541,18 @@
     const row = document.createElement('article');
     row.className = output === target ? 'message outgoing' : 'message';
     const meta = child(row, 'div', '', 'meta');
-    const direction = (source === 'und' ? '?' : source.toUpperCase()) +
-      (ttsText ? ' → ' + output.toUpperCase() : ' · Original');
-    child(meta, 'span', speaker ? speaker + ' · ' + direction : direction);
+    const label = child(meta, 'span', '');
+    const prefix = (speaker ? speaker + ' · ' : '') + (source === 'und' ? '?' : source.toUpperCase());
+    const entry = { speaker, translated: original, original, phrase: original,
+      timestamp: new Date().toISOString(), source, output };
+    history.push(entry);
+    if (history.length > 5000) history.shift();
+    const retry = child(meta, 'button', 'Traduire', 'retry');
+    retry.hidden = true;
     const copy = child(meta, 'button', 'Copier');
     copy.onclick = async () => {
       try {
-        await navigator.clipboard.writeText(translated);
+        await navigator.clipboard.writeText(entry.translated);
         copy.textContent = 'Copié';
         setTimeout(() => { copy.textContent = 'Copier'; }, 1600);
       } catch { warn('Copie indisponible. Sélectionnez le texte pour le copier.'); }
@@ -498,33 +561,57 @@
     replay.onclick = () => {
       const stop = current?.row === row;
       cancelSpeech();
-      if (!stop) { speech.push({ text: translated, row }); nextSpeech(); }
+      if (!stop) { speech.push({ text: entry.translated, row }); nextSpeech(); }
     };
-    const text = child(row, 'p', translated, 'text');
-    text.lang = ttsText ? output : source;
+    const text = child(row, 'p', original, 'text');
+    text.lang = source;
     text.dir = 'auto';
-    if (ttsText) {
-      const detail = child(row, 'p', original, 'source');
-      detail.lang = source;
-      detail.dir = 'auto';
-    }
     $('empty').hidden = true;
     if (log.childElementCount >= 300) log.firstElementChild.remove();
     log.appendChild(row);
+
+    const job = {
+      row, original, output, session,
+      pending() {
+        retry.hidden = true;
+        label.textContent = prefix + ' · Traduction…';
+      },
+      unavailable() {
+        label.textContent = prefix + ' · Original';
+        retry.hidden = false;
+      },
+      complete(value, autoplay) {
+        const pinned = nearBottom();
+        label.textContent = prefix + ' → ' + output.toUpperCase();
+        entry.translated = value;
+        text.textContent = value;
+        text.lang = output;
+        if (value !== original) {
+          entry.phrase = value + ' (' + original + ')';
+          const detail = child(row, 'p', original, 'source');
+          detail.lang = source;
+          detail.dir = 'auto';
+          if (autoplay && State.recording && tts.checked) {
+            if (speech.length >= 5) warn('Retard de lecture. Utilisez Écouter pour ce message.');
+            else { speech.push({ text: value, row }); nextSpeech(); }
+          }
+        }
+        if (pinned) $('latest').onclick();
+      },
+    };
+    retry.onclick = () => scheduleTranslation(job, true);
+    // Older APIs may already have translated the segment.
+    if (source === output || result['translation_' + output]) job.complete(message.translated, !!message.ttsText);
+    else scheduleTranslation(job);
     if (follow) $('latest').onclick();
     else $('latest').hidden = false;
-    history.push({ speaker, translated, original, phrase: ttsText ? translated + ' (' + original + ')' : original,
-      timestamp: new Date().toISOString(), source, output });
-    if (history.length > 5000) history.shift();
-    if (State.recording && tts.checked && ttsText) {
-      if (speech.length >= 5) warn('Retard de lecture. Utilisez Écouter pour ce message.');
-      else { speech.push({ text: translated, row }); nextSpeech(); }
-    }
   }
 
   $('clear').onclick = () => {
     if (history.length && !confirm('Effacer la conversation et son historique d’export ?')) return;
     cancelSpeech();
+    translations.length = 0;
+    translationController?.abort();
     log.replaceChildren();
     history.length = 0;
     voices.clear();
