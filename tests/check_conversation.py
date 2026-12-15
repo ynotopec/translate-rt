@@ -13,7 +13,7 @@ HARNESS = """
 window.requests = [];
 window.plays = 0;
 window.fetch = (url, init) => new Promise(resolve => {
-  requests.push({url, init, reply: data => resolve(Response.json(data))});
+  requests.push({url, init, reply: (data, status = 200) => resolve(Response.json(data, {status}))});
 });
 navigator.mediaDevices.getUserMedia = async () => {
   const ctx = new AudioContext();
@@ -47,6 +47,15 @@ def run(browser):
     page.route('**/*', serve)
     page.add_init_script(HARNESS)
     page.goto('https://localhost/')
+
+    # Poll from Playwright without requiring unsafe-eval in the page CSP.
+    def wait_for_request(condition):
+        for _ in range(100):
+            if page.evaluate(condition):
+                return
+            page.wait_for_timeout(50)
+        raise AssertionError(condition)
+
     for width, height in [(320, 568), (390, 844), (1280, 800)]:
         page.set_viewport_size({'width': width, 'height': height})
         assert page.evaluate('document.body.scrollWidth <= innerWidth')
@@ -74,7 +83,7 @@ def run(browser):
     assert page.evaluate("requests[0].init.body.get('file').size") > 0
     assert page.evaluate("requests[0].init.body.get('diarize')") == 'true'
     page.evaluate("requests[1].reply({transcription:'Dos', detected_lang:'es', translation_fr:'Deux'})")
-    page.wait_for_function('requests.length === 3')
+    wait_for_request('requests.length === 3')
     expect(page.locator('.message')).to_have_count(0)
     page.evaluate("requests[0].reply({transcription:'Un', detected_lang:'fr', translation_es:'Uno'})")
     expect(page.locator('.text')).to_have_text(['Uno', 'Deux'])
@@ -84,7 +93,7 @@ def run(browser):
     page.evaluate('requests[3].reply({})')
     page.wait_for_timeout(800)
     page.click('#recordButton')
-    page.wait_for_function('requests.length === 5')
+    wait_for_request('requests.length === 5')
     assert page.evaluate('plays') == 0
     page.evaluate("requests[4].reply({transcription:'Fin', detected_lang:'fr', translation_es:'Final'})")
     page.evaluate('requests[2].reply({transcription:"Bruit", diarization:{noise:true}})')
@@ -106,10 +115,45 @@ def run(browser):
     expect(page.locator('#status')).to_have_text('À l’écoute')
     page.wait_for_timeout(800)
     page.click('#recordButton')
-    page.wait_for_function('requests.length === 6')
+    wait_for_request('requests.length === 6')
     assert page.evaluate("requests[5].init.body.get('diarize')") == 'false'
-    page.evaluate('requests[5].reply({})')
+    assert page.evaluate("requests[5].init.body.get('transcribe_only')") == 'true'
+    page.evaluate("requests[5].reply({transcription:'Bonjour', detected_lang:'fr'})")
+    expect(page.locator('.text')).to_have_text('Bonjour')
     expect(page.locator('#status')).to_have_text('Micro arrêté')
+    assert page.evaluate('requests[6].url') == '/api/translate-text'
+    assert page.evaluate('JSON.parse(requests[6].init.body)') == {'text': 'Bonjour', 'target_lang': 'es'}
+
+    def clip(text):
+        index = page.evaluate('requests.length')
+        page.click('#recordButton')
+        expect(page.locator('#status')).to_have_text('À l’écoute')
+        page.wait_for_timeout(800)
+        page.click('#recordButton')
+        wait_for_request(f"requests[{index}]?.url === '/api/upload'")
+        page.evaluate("text => requests.at(-1).reply({transcription:text, detected_lang:'es'})", text)
+        expect(page.locator('.text').last).to_have_text(text)
+
+    # A slow translation does not block the next upload. Saturation opens the circuit.
+    clip('Dos')
+    page.evaluate('requests[6].reply({}, 503)')
+    expect(page.locator('.retry:visible')).to_have_count(2)
+    clip('Tres')
+    expect(page.locator('.retry:visible')).to_have_count(3)
+    assert page.evaluate('requests.length') == 9
+    page.evaluate('''() => {
+      const previous = performance.now.bind(performance);
+      performance.now = () => previous() + 16000;
+    }''')
+    clip('Cuatro')
+    assert page.evaluate('JSON.parse(requests[10].init.body).target_lang') == 'fr'
+    page.evaluate("requests[10].reply({translation:'Quatre'})")
+    expect(page.locator('.text').last).to_have_text('Quatre')
+    page.locator('.retry').first.click()
+    assert page.evaluate('requests[11].url') == '/api/translate-text'
+    page.evaluate("requests[11].reply({translation:'Hola'})")
+    expect(page.locator('.text')).to_have_text(['Hola', 'Dos', 'Tres', 'Quatre'])
+    expect(page.locator('.source')).to_have_text(['Bonjour', 'Cuatro'])
     assert not errors, errors
     page.close()
 

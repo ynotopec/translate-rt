@@ -60,7 +60,8 @@ def proxy_api(operation):
     token = os.getenv('TRANSLATE_RT_API_TOKEN', '').strip()
     if token:
         headers['Authorization'] = f'Bearer {token}'
-    override = {'upload': 'TRANSLATE_RT_UPLOAD_URL', 'tts-proxy': 'TRANSLATE_RT_TTS_URL'}
+    override = {'upload': 'TRANSLATE_RT_UPLOAD_URL', 'tts-proxy': 'TRANSLATE_RT_TTS_URL',
+                'translate-text': 'TRANSLATE_RT_TRANSLATE_URL'}
     endpoint_override = os.getenv(override.get(operation, ''), '')
     api_base = _frontend_api_base()
     if not endpoint_override and not api_base:

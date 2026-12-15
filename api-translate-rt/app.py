@@ -431,6 +431,7 @@ def process_audio_chunk(
     target_lang: str,
     *,
     conversation: bool = False,
+    transcribe_only: bool = False,
     diarize: bool = True,
 ) -> Dict[str, Any]:
     """Run the audio pipeline while overlapping independent provider calls.
@@ -471,11 +472,11 @@ def process_audio_chunk(
                 detected_lang = hint.lower()
             else:
                 detected_lang = detect_language(transcription)
-            if conversation:
+            if not transcribe_only and conversation:
                 output = target_lang if detected_lang == primary_lang else primary_lang
                 if output != detected_lang:
                     translations[f'translation_{output}'] = translate_text(transcription, output)
-            else:
+            elif not transcribe_only:
                 translations = build_translations(transcription, detected_lang, primary_lang, target_lang)
     finally:
         # Always settle the future before returning or propagating an error.
@@ -599,6 +600,7 @@ def upload(
     target_lang: str = Form('fr', max_length=35, pattern=r'^[A-Za-z]{2,3}(?:-[A-Za-z0-9]{2,8})*$'),
     primary_lang: str = Form('fr', max_length=35, pattern=r'^[A-Za-z]{2,3}(?:-[A-Za-z0-9]{2,8})*$'),
     conversation: bool = Form(False),
+    transcribe_only: bool = Form(False),
     diarize: Literal['true', 'false'] = Form('true'),
 ) -> Dict[str, Any]:
     if not file:
@@ -641,6 +643,7 @@ def upload(
             primary_lang,
             target_lang,
             conversation=conversation,
+            transcribe_only=transcribe_only,
             diarize=diarize == 'true',
         )
     except HTTPException:

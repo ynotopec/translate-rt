@@ -28,8 +28,7 @@ The browser remembers both languages and the automatic speech preference.
 Speaker recognition is enabled by default when configured. The browser ignores
 segments flagged as noise by this service. Automatic speech starts off for new
 users. Individual messages can be copied or played on demand. Spoken playback
-pauses capture, but waiting for synthesis does not. Stop closes the microphone immediately
-and lets pending text finish before another session starts.
+pauses capture, but waiting for synthesis does not. Stop closes the microphone immediately. Only pending audio uploads delay a new session.
 
 Options include larger text, hidden originals, a face-to-face view that rotates
 messages going to the second language, export and clear. The view retains
@@ -44,11 +43,20 @@ also sends shorter voice-qualified clips. Two uploads can run concurrently.
 At eight outstanding segments (including results waiting for earlier ones),
 capture stops with a warning and the queue drains in order.
 
+Each accepted transcript appears immediately, even when originals are hidden.
+The browser translates text separately, one request at a time (six waiting
+segments maximum). After a failure or a 12-second browser timeout, automatic
+translation pauses for 15 seconds. The next new segment after that interval
+tries again. Skipped and failed segments keep their original text. Use
+**Traduire** on a message to retry only that text, even during the pause.
+Manual retries do not trigger automatic playback. Export captures the current
+state, including originals for any unfinished translations.
+
 **Rollout:** update the API first. The browser sends multipart fields
-`conversation=true` and `diarize=true` by default. Unchecking the speaker
+`conversation=true`, `transcribe_only=true` and `diarize=true` by default. Unchecking the speaker
 option before recording sends `diarize=false`.
 Conversation mode accepts nonempty short clips below the legacy 16,000-byte
-threshold and requests only the displayed translation. Two-letter ASR
+threshold. With `transcribe_only=true`, /upload skips translation entirely. Two-letter ASR
 language codes take priority over text detection in this mode. Existing clients
 omitting the flags retain the original filter, translations and diarization.
 A legacy backend may silently ignore short low-bitrate recordings.
@@ -133,10 +141,12 @@ Restart=always
 
 ## Security and deployment
 
-The bundled browser now calls `/api/upload` and `/api/tts-proxy` on **the Flask origin**.
+The bundled browser now calls `/api/upload`, `/api/translate-text` and `/api/tts-proxy` on **the Flask origin**.
 Flask forwards the request and adds `TRANSLATE_RT_API_TOKEN` on the server; this token
 is never delivered in HTML or JavaScript. Existing `TRANSLATE_RT_*_URL` overrides
 still select the upstream destination, but the Flask host must now reach it.
+For translation, set `TRANSLATE_RT_API_BASE` or the explicit endpoint
+`TRANSLATE_RT_TRANSLATE_URL` on Flask.
 Configure the same strong token in both services. Direct API clients continue to
 use `Authorization: Bearer <token>` on the existing routes.
 
