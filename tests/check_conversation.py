@@ -303,7 +303,7 @@ def run(browser):
     assert page.evaluate('JSON.parse(requests[3].init.body).text') == joined
     expect(page.locator('.text')).to_have_text(joined)
 
-    # Full duplex: live microphone, ducking, delayed ASR echo and manual retry.
+    # Full duplex: live microphone, constant playback volume, delayed ASR echo and manual retry.
     page.reload()
     page.click('#settings')
     page.uncheck('#pauseDuringSpeech')
@@ -325,14 +325,15 @@ def run(browser):
     expect(page.locator('#status')).to_have_text('Lecture · micro actif')
     assert page.evaluate('playback.context === inputContext')
     assert page.evaluate('outputGain instanceof GainNode')
-    wait_for_request('Math.abs(outputGain.gain.value - 0.25) < 0.01')
+    assert page.evaluate('outputGain.gain.value') == 1
     cut()
     wait_for_request('requests.length === 4')
     assert page.evaluate('requests[3].url') == '/api/upload'
     page.wait_for_timeout(700)
+    assert page.evaluate('outputGain.gain.value') == 1  # Speech during playback
     page.evaluate('mute()')
-    wait_for_request('outputGain.gain.value > 0.99')
     wait_for_request('requests.length === 5')
+    assert page.evaluate('outputGain.gain.value') == 1  # Silence after speech
     page.evaluate('playback.stop()')
     page.evaluate("requests[3].reply({transcription:'HOLA a todos.', detected_lang:'es'})")
     expect(page.locator('.meta').last).to_contain_text('Écho possible')
