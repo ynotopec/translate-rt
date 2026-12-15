@@ -1,4 +1,4 @@
-"""Optional Chromium smoke test. Never sends microphone data or contacts providers."""
+"""Chromium smoke test. Never sends microphone data or contacts providers."""
 import base64
 import os
 import subprocess
@@ -182,8 +182,13 @@ def run(browser):
     expect(page.locator('.source')).to_have_text(['Bonjour', 'Cuatro'])
     # Capture two adjacent chunks before ASR answers. The second may take
     # longer than the silence window to finish or to reach the browser.
-    def cut():
+    def cut(*, stop_tone=False):
         page.wait_for_timeout(800)
+        if stop_tone:
+            # Drain buffered samples before the next clip starts. Waiting for
+            # the upload first can leave real tone samples in the next clip.
+            page.evaluate('mute()')
+            page.wait_for_timeout(350)
         page.evaluate('''() => {
           const previous = performance.now.bind(performance);
           performance.now = () => previous() + 7000;
@@ -235,13 +240,13 @@ def run(browser):
     # No continuation: release the original once without waiting for another upload.
     page.click('#recordButton')
     expect(page.locator('#status')).to_have_text('À l’écoute')
-    cut()
+    cut(stop_tone=True)
     wait_for_request('requests.length === 21')
-    page.evaluate('mute()')
     reply(20, 'Nous attendons le train')
     expect(page.locator('.text').last).to_have_text('Nous attendons le train')
     assert page.evaluate('requests.length') == 21
     wait_for_request('requests.length === 22')
+    assert page.evaluate('requests[21].url') == '/api/translate-text'
     assert page.evaluate('JSON.parse(requests[21].init.body).text') == 'Nous attendons le train'
     page.click('#recordButton')
     expect(page.locator('#status')).to_have_text('Micro arrêté')

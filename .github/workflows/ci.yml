@@ -19,6 +19,20 @@ jobs:
       - run: python -m pytest -q api-translate-rt/tests
       - run: node --check static/js/code.js && node --test tests/frontend.test.cjs
       - run: pip-audit -r requirements.lock -r api-translate-rt/requirements.lock
+  conversation:
+    if: github.event_name == 'pull_request' || github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install --require-hashes -r requirements.lock
+      - run: python -m pip install playwright==1.56.0
+      - run: python -m playwright install --with-deps chromium
+      - run: sudo apt-get update && sudo apt-get install -y ffmpeg
+      - run: python tests/check_conversation.py
   secrets:
     runs-on: ubuntu-latest
     steps:
@@ -35,6 +49,10 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: docker build -t translate-rt:ci .
+      - name: Check Gunicorn worker timeout
+        run: |
+          docker run --rm -e GUNICORN_CMD_ARGS=--print-config translate-rt:ci | grep -E '^timeout[[:space:]]*=[[:space:]]*180$'
+          docker run --rm -e GUNICORN_CMD_ARGS=--print-config -e GUNICORN_TIMEOUT=120 translate-rt:ci | grep -E '^timeout[[:space:]]*=[[:space:]]*120$'
       - uses: aquasecurity/trivy-action@57a97c7e7821a5776cebc9bb87c984fa69cba8f1 # 0.35.0
         with:
           image-ref: translate-rt:ci
