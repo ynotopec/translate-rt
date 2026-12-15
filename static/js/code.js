@@ -161,29 +161,24 @@
           return;
         }
         const audio = {
-          noiseSuppression: true, echoCancellation: true, autoGainControl: false,
-          channelCount: 1, sampleRate: { ideal: 16000 },
+          noiseSuppression: true, echoCancellation: true, autoGainControl: true,
+          channelCount: 1,
         };
         State.stream = await navigator.mediaDevices.getUserMedia({ audio });
         const track = State.stream.getAudioTracks()[0];
-        // Upgrade the open track without requesting the microphone twice.
-        const modes = track.getCapabilities?.().echoCancellation;
-        if (modes?.includes('all') && track.applyConstraints) {
-          try {
-            await track.applyConstraints({ ...audio, echoCancellation: { exact: 'all' } });
-          } catch {
-            // A rejected constraint leaves the original track settings intact.
-          }
-        }
         const { echoCancellation: echo, autoGainControl } = track.getSettings?.() || {};
         console.info('[translate-rt] microphone', { echoCancellation: echo, autoGainControl });
-        State.duplex = !pauseDuringSpeech.checked && (echo === true || echo === 'all');
+        State.duplex = !pauseDuringSpeech.checked;
         const context = State.audioContext = new AudioContext();
         await context.resume();
         State.analyser = context.createAnalyser();
         State.analyser.fftSize = 2048;
         State.dataArray = new Float32Array(State.analyser.fftSize);
         context.createMediaStreamSource(State.stream).connect(State.analyser);
+        // Keep the analysis branch active without sending the mic to the speakers.
+        const silent = context.createGain();
+        silent.gain.value = 0;
+        State.analyser.connect(silent).connect(context.destination);
         const mimeType = ['audio/webm;codecs=opus', 'audio/ogg;codecs=opus']
           .find(type => MediaRecorder.isTypeSupported(type));
         const recorder = State.mediaRecorder = new MediaRecorder(State.stream,
@@ -432,7 +427,9 @@
   let playing = false;
   function updateVolume(task) {
     const volume = State.isSpeech ? 0.25 : 1;
-    if (task.audio.volume !== volume) task.audio.volume = volume;
+    if (task.volume === volume) return;
+    task.volume = volume;
+    task.gain.gain.setTargetAtTime(volume, task.gain.context.currentTime, 0.015);
   }
 
   // Scope the comparison to audio heard during this clip, even if ASR is slow.
@@ -460,6 +457,13 @@
     if (current !== task) return;
     current = null;
     clearTimeout(task.timeout);
+    if (task.mediaNode) task.mediaNode.disconnect();
+    if (task.gain) task.gain.disconnect();
+    if (task.source) {
+      task.source.onended = null;
+      if (task.started) task.source.stop();
+      task.source.disconnect();
+    }
     if (task.url) URL.revokeObjectURL(task.url);
     if (task.audio) {
       task.audio.onended = task.audio.onerror = null;
@@ -492,20 +496,54 @@
       const blob = await response.blob();
       if (current !== task) return;
       clearTimeout(task.timeout);
-      task.url = URL.createObjectURL(blob);
-      task.audio = new Audio(task.url);
-      task.audio.onended = () => finishSpeech(task);
-      task.audio.onerror = failed;
       task.timeout = setTimeout(failed, 120000);
+      if (State.recording && State.duplex) {
+        // Use the same Web Audio context for microphone analysis and TTS output.
+        const context = State.audioContext;
+        let buffer;
+        try {
+          buffer = await context.decodeAudioData(await blob.arrayBuffer());
+        } catch {
+          if (current !== task) return;
+          // Some browsers support the container only via HTMLAudioElement.
+          console.info('[translate-rt] TTS via MediaElementAudioSourceNode');
+        }
+        if (current !== task) return;
+        task.gain = context.createGain();
+        task.gain.connect(context.destination);
+        if (buffer) {
+          task.source = context.createBufferSource();
+          task.source.buffer = buffer;
+          task.source.connect(task.gain);
+          task.source.onended = () => finishSpeech(task);
+        }
+      }
+      if (!task.source) {
+        task.url = URL.createObjectURL(blob);
+        task.audio = new Audio(task.url);
+        task.audio.onended = () => finishSpeech(task);
+        task.audio.onerror = failed;
+        if (task.gain) {
+          task.mediaNode = task.gain.context.createMediaElementSource(task.audio);
+          task.mediaNode.connect(task.gain);
+        }
+      }
       const play = async () => {
         task.ready = null;
         playing = true;
-        if (State.recording && State.duplex) updateVolume(task);
+        if (task.gain) updateVolume(task);
         else Recorder.pause();
         task.row.classList.add('playing');
         task.row.querySelector('.replay').textContent = 'Arrêter';
         status();
-        try { await task.audio.play(); } catch { failed(); }
+        try {
+          if (task.gain?.context.state === 'suspended') await task.gain.context.resume();
+          if (current !== task) return;
+          if (task.source) {
+            task.source.start();
+            task.started = true;
+          } else await task.audio.play();
+        } catch { failed(); }
       };
       if (task.automatic && State.recording && !State.duplex) task.ready = play;
       else await play();
@@ -722,6 +760,7 @@
     };
     const replay = child(meta, 'button', 'Écouter', 'replay');
     replay.onclick = () => {
+      if (State.starting) return;
       const stop = current?.row === row;
       cancelSpeech();
       if (!stop) { speech.push({ text: entry.translated, row }); nextSpeech(); }

@@ -1,5 +1,7 @@
 """Optional Chromium smoke test. Never sends microphone data or contacts providers."""
+import base64
 import os
+import subprocess
 import sys
 from pathlib import Path
 
@@ -13,11 +15,12 @@ HARNESS = """
 window.requests = [];
 window.plays = 0;
 window.fetch = (url, init) => new Promise(resolve => {
-  requests.push({url, init, reply: (data, status = 200) => resolve(Response.json(data, {status}))});
+  requests.push({url, init, replyAudio: data => resolve(new Response(
+    Uint8Array.from(atob(data), c => c.charCodeAt(0)), {headers: {'Content-Type': 'audio/ogg'}}
+  )), reply: (data, status = 200) => resolve(Response.json(data, {status}))});
 });
 navigator.mediaDevices.getUserMedia = async ({audio}) => {
   window.micOptions = audio;
-  window.upgrades = [];
   const ctx = new AudioContext();
   const stream = ctx.createMediaStreamDestination();
   const tone = ctx.createOscillator();
@@ -25,16 +28,23 @@ navigator.mediaDevices.getUserMedia = async ({audio}) => {
   tone.start();
   window.mute = () => tone.stop();
   await ctx.resume();
-  const track = stream.stream.getAudioTracks()[0];
-  let echoCancellation = window.echoEnabled;
-  track.getCapabilities = () => ({echoCancellation: window.echoModes || [true, false]});
-  track.applyConstraints = async options => {
-    upgrades.push(options);
-    if (window.rejectAll) throw new DOMException('Unavailable', 'OverconstrainedError');
-    echoCancellation = options.echoCancellation.exact;
-  };
-  track.getSettings = () => ({echoCancellation, autoGainControl: audio.autoGainControl});
   return stream.stream;
+};
+const input = AudioContext.prototype.createMediaStreamSource;
+AudioContext.prototype.createMediaStreamSource = function(stream) {
+  window.inputContext = this;
+  return input.call(this, stream);
+};
+const connect = AudioNode.prototype.connect;
+AudioNode.prototype.connect = function(node, ...args) {
+  if (this instanceof AudioBufferSourceNode) window.outputGain = node;
+  return connect.call(this, node, ...args);
+};
+const start = AudioBufferSourceNode.prototype.start;
+AudioBufferSourceNode.prototype.start = function(...args) {
+  window.playback = this;
+  plays++;
+  return start.apply(this, args);
 };
 window.Audio = class {
   play() { window.audioPlaying = this; plays++; return Promise.resolve(); }
@@ -83,9 +93,10 @@ def run(browser):
     page.check('#toggleTTS')
     page.click('#recordButton')
     expect(page.locator('#status')).to_have_text('À l’écoute')
-    assert page.evaluate('micOptions.autoGainControl') is False
-    assert page.evaluate('micOptions.echoCancellation') is True
-    assert page.evaluate('upgrades') == []
+    assert page.evaluate('micOptions') == {
+        'autoGainControl': True, 'echoCancellation': True,
+        'noiseSuppression': True, 'channelCount': 1,
+    }
     # Accelerate max-duration cuts using a synthetic clock offset.
     for i in range(3):
         page.wait_for_timeout(800)
@@ -238,6 +249,9 @@ def run(browser):
     # TTS for the complete prefix becomes ready during the next spoken clip.
     page.evaluate("requests[21].reply({translation:'Esperamos el tren'})")
     expect(page.locator('.text').last).to_have_text('Esperamos el tren')
+    page.click('#settings')
+    page.check('#pauseDuringSpeech')
+    page.click('#preferences .close')
     page.check('#toggleTTS')
     page.click('#recordButton')
     expect(page.locator('#status')).to_have_text('À l’écoute')
@@ -291,7 +305,9 @@ def run(browser):
 
     # Full duplex: live microphone, ducking, delayed ASR echo and manual retry.
     page.reload()
-    page.evaluate("window.echoEnabled = true; window.echoModes = [true, false, 'all']")
+    page.click('#settings')
+    page.uncheck('#pauseDuringSpeech')
+    page.click('#preferences .close')
     page.check('#toggleTTS')
     page.click('#recordButton')
     expect(page.locator('#status')).to_have_text('À l’écoute')
@@ -301,20 +317,23 @@ def run(browser):
     wait_for_request('requests.length === 2')
     page.evaluate("requests[1].reply({translation:'¡Hola a todos!'})")
     wait_for_request('requests.length === 3')
-    page.evaluate('requests[2].reply({})')
+    opus = subprocess.check_output([
+        'ffmpeg', '-loglevel', 'error', '-f', 'lavfi', '-i', 'sine=frequency=560:sample_rate=48000',
+        '-t', '12', '-c:a', 'libopus', '-f', 'ogg', 'pipe:1',
+    ])
+    page.evaluate('data => requests[2].replyAudio(data)', base64.b64encode(opus).decode())
     expect(page.locator('#status')).to_have_text('Lecture · micro actif')
-    assert page.evaluate('upgrades') == [
-        {**page.evaluate('micOptions'), 'echoCancellation': {'exact': 'all'}, 'autoGainControl': False}
-    ]
-    wait_for_request('audioPlaying.volume === 0.25')
+    assert page.evaluate('playback.context === inputContext')
+    assert page.evaluate('outputGain instanceof GainNode')
+    wait_for_request('Math.abs(outputGain.gain.value - 0.25) < 0.01')
     cut()
     wait_for_request('requests.length === 4')
     assert page.evaluate('requests[3].url') == '/api/upload'
     page.wait_for_timeout(700)
     page.evaluate('mute()')
-    wait_for_request('audioPlaying.volume === 1')
+    wait_for_request('outputGain.gain.value > 0.99')
     wait_for_request('requests.length === 5')
-    page.evaluate('audioPlaying.onended()')
+    page.evaluate('playback.stop()')
     page.evaluate("requests[3].reply({transcription:'HOLA a todos.', detected_lang:'es'})")
     expect(page.locator('.meta').last).to_contain_text('Écho possible')
     assert page.evaluate('requests.length') == 5
@@ -336,7 +355,6 @@ def run(browser):
     page.check('#pauseDuringSpeech')
     page.reload()
     expect(page.locator('#pauseDuringSpeech')).to_be_checked()
-    page.evaluate('window.echoEnabled = true')
     page.click('#recordButton')
     expect(page.locator('#status')).to_have_text('À l’écoute')
     cut()
@@ -347,13 +365,6 @@ def run(browser):
     wait_for_request('requests.length === 3')
     page.evaluate('requests[2].reply({})')
     expect(page.locator('#status')).to_have_text('Lecture · micro en pause')
-    page.click('#recordButton')
-    # Advertising "all" does not guarantee that the current device accepts it.
-    page.reload()
-    page.evaluate("window.echoEnabled = true; window.echoModes = ['all', true]; window.rejectAll = true")
-    page.click('#recordButton')
-    expect(page.locator('#status')).to_have_text('À l’écoute')
-    assert page.evaluate('upgrades.length') == 1
     page.click('#recordButton')
     assert not errors, errors
     page.close()

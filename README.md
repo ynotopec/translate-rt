@@ -28,23 +28,24 @@ The browser remembers both languages and the automatic speech preference.
 Speaker recognition is enabled by default when configured. The browser ignores
 segments flagged as noise by this service. Automatic speech starts off for new
 users. Individual messages can be copied or played on demand. The browser requests
-echo cancellation with automatic gain control disabled. If the track advertises
-the "all" mode, the app requests it on the same track. Otherwise, or if the
-request fails, the original boolean request remains in effect. Check the
-browser console for `[translate-rt] microphone` to see the settings reported
-by the device. An undefined value means the browser did not report it.
+mono capture, echo cancellation, noise suppression and automatic gain control,
+as in [echo-cancel.html](https://github.com/ynotopec/api-realtime-ai/blob/main/external-test/echo-cancel.html).
+Check the browser console for `[translate-rt] microphone` to see the settings
+reported by the browser. An undefined value means the setting was not reported.
 
-When the microphone reports echo cancellation enabled (true or "all"), playback keeps capture
-active by default. Detected speech lowers playback volume to 25% until
-speech stops. Echo cancellation varies by browser, device and volume.
+Playback keeps capture active by default. Detected speech lowers playback volume to 25% until
+speech stops. Duplex playback decodes the TTS response into an AudioBuffer
+and plays it through the same AudioContext used by the microphone analyser.
+The analyser output is muted. Only the original microphone track is recorded.
+If decoding fails, a media element feeds the same audio context.
+Echo cancellation varies by browser, device and volume.
 During overlapping speech, a normalized match to the spoken text or an
 excerpt of at least 12 characters is marked “Écho possible”. It remains
 visible and exportable, with manual translation available. This heuristic
 may flag real repetitions or miss an inaccurate transcript.
 
 If you hear feedback, stop recording and enable “Mettre le micro en pause”
-in Options. This preference is saved locally. This mode is also used when
-echo cancellation is unconfirmed. Automatic playback then waits for a quiet
+in Options. This preference is saved locally. Automatic playback then waits for a quiet
 clip with no pending fragment. Manual replay remains immediate. Playback
 pauses capture and the 1.5 s continuation window only in this mode.
 Waiting for synthesis never pauses capture. Stop closes the microphone immediately. Only pending audio uploads delay a new session.
@@ -55,7 +56,7 @@ messages going to the second language, export and clear. The view retains
 recording sessions until cleared or reloaded. Export before reaching that limit.
 When reading older messages, use the jump button to follow the conversation again.
 
-The browser requests mono audio at an ideal 16 kHz and prefers Opus at
+The browser requests mono audio at the device’s default capture rate and prefers Opus at
 32 kbps. Actual settings depend on the browser and device. Segments close
 after 700 ms of detected silence (minimum segment 1 s) or at 6.5 s. Stop
 also sends shorter voice-qualified clips. Two uploads can run concurrently.
@@ -239,7 +240,7 @@ node --test tests/frontend.test.cjs
 
 For an optional local browser check, install Playwright in the test environment
 and run the following from the repository root with frontend auth disabled.
-The test uses synthetic audio, real MediaRecorder and mocked network/playback.
+The test uses synthetic audio, real MediaRecorder, FFmpeg (libopus), Web Audio playback and mocked network responses.
 It blocks external assets. Set `CHROMIUM_PATH` to use an existing executable.
 
 ```bash
