@@ -33,8 +33,8 @@ as in [echo-cancel.html](https://github.com/ynotopec/api-realtime-ai/blob/main/e
 Check the browser console for `[translate-rt] microphone` to see the settings
 reported by the browser. An undefined value means the setting was not reported.
 
-Playback keeps capture active by default. Detected speech lowers playback volume to 25% until
-speech stops. Duplex playback decodes the TTS response into an AudioBuffer
+Playback keeps capture active by default. Microphone activity does not change
+the playback volume. Duplex playback decodes the TTS response into an AudioBuffer
 and plays it through the same AudioContext used by the microphone analyser.
 The analyser output is muted. Only the original microphone track is recorded.
 If decoding fails, a media element feeds the same audio context.

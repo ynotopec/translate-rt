@@ -344,7 +344,6 @@
         State.silenceStart = t;
       }
 
-      if (playing && State.duplex) updateVolume(current);
       if (tail) checkTail();
       const chunkLongEnough = t - State.recordingStart > Limits.minChunkDuration;
       const silence = !State.isSpeech && State.hadSpeechSinceResume && State.silenceStart &&
@@ -425,13 +424,6 @@
   const speech = [];
   let current = null;
   let playing = false;
-  function updateVolume(task) {
-    const volume = State.isSpeech ? 0.25 : 1;
-    if (task.volume === volume) return;
-    task.volume = volume;
-    task.gain.gain.setTargetAtTime(volume, task.gain.context.currentTime, 0.015);
-  }
-
   // Scope the comparison to audio heard during this clip, even if ASR is slow.
   function possibleEcho(text, playbackTexts) {
     if (!playbackTexts.size) return false;
@@ -531,8 +523,7 @@
       const play = async () => {
         task.ready = null;
         playing = true;
-        if (task.gain) updateVolume(task);
-        else Recorder.pause();
+        if (!task.gain) Recorder.pause();
         task.row.classList.add('playing');
         task.row.querySelector('.replay').textContent = 'Arrêter';
         status();
